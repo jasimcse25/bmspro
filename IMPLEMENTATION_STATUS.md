@@ -1508,3 +1508,15 @@ only after the Phase 4 review passes. Nothing in Phase 5 has been built.
   `IMPLEMENTATION_STATUS.md` present at that commit. Parent independently
   re-verified before pushing: backend pytest **117 passed**, Alembic head
   `0004`, frontend `tsc --noEmit` clean, Vitest **57/57**.
+
+## Published to GitHub — Phase 4 (2026-12-09)
+
+- **Phase 4 snapshot commit:** `9ad1bd7bb856d64946246894087869f1e90044ec`
+  (208 files, `.github/workflows/ci.yml` excluded — API 403 for workflow
+  files, as in Phases 0–3). Verified on GitHub: migration `0006`,
+  `IMPLEMENTATION_STATUS.md` present at that commit. Parent independently
+  re-verified before pushing: backend pytest **143 passed**, Alembic head
+  `0006` on SQLite AND on real PostgreSQL 16.16 (scratch DB owned by the
+  non-superuser `bmspro` user, 0001→0006 clean, 29 tables, boolean
+  default confirmed `false` — this proves the 0004 fix), frontend
+  `tsc --noEmit` clean, Vitest **75/75**.
