@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 0 — Architecture |
-| **Version** | 0.1.0 (Phase 0) |
+| **Status** | Phase 1 — migration 0002 implemented (see §15.1); the rest of this schema is unchanged from Phase 0 |
+| **Version** | 0.2.0 (Phase 1) |
 | **Database** | PostgreSQL 16 |
 | **ORM / Migrations** | SQLAlchemy 2.0, Alembic 1.13+ |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (product/stack), `TENANT_SECURITY_DESIGN.md` (RLS, RBAC), `API_SPECIFICATION.md` (how these tables are exposed) |
@@ -130,6 +130,12 @@ users ──< ai_sessions (as requester)
 ### 3.1 `users`
 
 One row per human user. A user may belong to multiple organisations (via `memberships`). Authentication credentials are stored here in Phase 1's auth design; password hashes must use a modern adaptive hash (Argon2id preferred, bcrypt acceptable) — the exact choice is a Phase 1 decision and must be recorded.
+
+> **Phase 1 decision (2026-12-09): bcrypt** (bcrypt 4.1.3, pinned). Argon2id
+> was the preference in the Phase 0 text, but bcrypt is the pinned, verified
+> choice for Phase 1 — recorded here and in `app/core/security.py`, not
+> silently substituted. Migration 0002 adds `status`, `last_login_at` and
+> `deleted_at` to this table.
 
 | Column | Type | Constraints / Notes |
 |---|---|---|
@@ -869,6 +875,45 @@ This section states **which tables get RLS and the policy shape**. The exact SQL
 
 **Important:** RLS is defence-in-depth. The application **must still filter by `organisation_id` in every query** (see `TENANT_SECURITY_DESIGN.md`). RLS catches a missed filter; it is not a substitute for writing the filter.
 
+### 15.1 Phase 1 implementation — migration 0002 (`0002_phase1_auth_rls`, 2026-12-09)
+
+Migration 0002 is the Phase 1 migration. It is linear (`0001` → `0002`,
+reversible `downgrade()` implemented) and verified against SQLite only —
+**RLS execution against Postgres 16 is NOT verified** (no Postgres in the
+dev VM; see `IMPLEMENTATION_STATUS.md`).
+
+New tables (all UUID PKs, `created_at`/`updated_at` where applicable):
+
+| Table | Purpose | Key columns |
+|---|---|---|
+| `refresh_tokens` | Rotating refresh tokens, stored only as SHA-256 hash | `user_id` FK, `token_hash` (unique, indexed), `expires_at`, `revoked_at` |
+| `invitations` | Membership invitations (recorded only — no email sent in Phase 1) | `organisation_id` FK, `email`, `role`, `token`, `status` (`pending`/`accepted`), `accepted_at` |
+| `audit_records` | Append-only audit (§14) | `organisation_id` (nullable), `user_id`, `actor_type`, `action`, `resource_type`, `resource_id`, `details` JSONB, `ip_address`, `user_agent` |
+
+Column additions in 0002: `users.status`, `users.last_login_at`,
+`users.deleted_at`; `memberships.invited_by`, `invited_at`, `accepted_at`;
+`organisations.ai_consent_external_providers`, `data_retention_days`;
+`projects` / `io_points` audit-field alignment. (The full column list is
+in the migration file; the tables above are the only new tables.)
+
+RLS enabled in 0002 (Postgres only; the SQL is skipped on SQLite) on:
+`organisations`, `users`, `memberships`, `projects`, `io_points`,
+`refresh_tokens`, `invitations`, `audit_records` — with one policy per
+table following the §15 shapes (member/shared-org/owner/tenant policies;
+see the migration for the exact SQL). Tables for later phases (documents,
+requirements, sequences, etc.) do not exist yet, so they have no policies
+yet — each phase's migration adds its tables and their RLS policies.
+
+**`FORCE ROW LEVEL SECURITY` is deliberately NOT enabled** for the
+application role in this migration (recorded in the migration header):
+the app role is the table owner in the current deployment model, and
+`FORCE RLS` for the owner role needs a separate application-role split
+that is a Phase 6 hardening item. Application-level `organisation_id`
+filtering is the enforced isolation in Phase 1; RLS is defence-in-depth
+on top of it. The application sets `app.current_organisation_id` /
+`app.current_user_id` per transaction via `SET LOCAL`
+(`app/core/security.py::set_tenant_context`) — a no-op on SQLite.
+
 **Migration order note:** RLS policies are created in the same migration as the table (or in a dedicated follow-up migration in Phase 1), and are enabled (`ALTER TABLE … ENABLE ROW LEVEL SECURITY`) with `FORCE ROW LEVEL SECURITY` considered for the application role in Phase 1 — the exact choice is recorded in the migration and in `TENANT_SECURITY_DESIGN.md`.
 
 ---
@@ -911,4 +956,4 @@ Before merging any schema change, confirm:
 
 ---
 
-*End of DATABASE_SCHEMA.md — Phase 0, 2026-12-09.*
+*End of DATABASE_SCHEMA.md — Phase 1, 2026-12-09.*

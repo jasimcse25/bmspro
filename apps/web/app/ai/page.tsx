@@ -1,5 +1,8 @@
+"use client";
+
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { useRequireAuth } from "@/lib/auth";
 
 const PROVIDERS = [
   { description: "No API key configured. No requests are sent.", name: "OpenAI" },
@@ -9,6 +12,10 @@ const PROVIDERS = [
 ];
 
 export default function AiPage() {
+  const auth = useRequireAuth();
+  if (auth.isLoading || !auth.isAuthenticated) {
+    return <p className="text-sm text-slate-400">Checking sign-in…</p>;
+  }
   return (
     <div>
       <h1 className="text-2xl font-bold text-slate-50">AI Gateway</h1>

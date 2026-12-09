@@ -3,9 +3,11 @@
 One unified engineering platform for building management systems — SaaS and
 Enterprise Private Cloud editions from a single shared codebase.
 
-**Status: Phase 0 complete — architecture and web foundation built and verified
-locally. Phase 1 has NOT started and will not start until the Phase 0
-architecture is approved. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).**
+**Status: Phase 1 complete — real JWT auth, organisations, memberships and
+tenant isolation implemented and verified locally (SQLite only; Postgres/RLS
+execution, Docker Compose and CI are still unverified — see
+[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)). Phase 2 has NOT
+started.**
 
 ## What it is
 
@@ -90,25 +92,37 @@ npm install
 npm run dev                   # http://localhost:3000
 ```
 
-## What is real vs demo (Phase 0 — read this first)
+## What is real vs demo (Phase 1 — read this first)
 
-- **Real:** FastAPI app with health endpoints, organisation/project/IO-point
-  CRUD scoped by `X-Organisation-Id`, tenant-isolation tests, AI gateway
-  interface + provider skeletons, Alembic migration 0001, Next.js pages,
-  typed Zod API client, CI workflow.
-- **Demo / labelled as such:** all dashboard, project and IO-list data shown
-  in the web UI is clearly-labelled DEMO data.
-- **Not implemented yet (honest placeholders):** authentication — `/login`
-  is UI only and auth routes return `501 Not Implemented`; real JWT auth,
-  RBAC enforcement and Postgres RLS land in Phase 1.
+- **Real:** FastAPI app with health endpoints, real JWT auth (register /
+  login / logout / refresh with rotation / me / switch-organisation, bcrypt,
+  15-minute access tokens), organisation + membership CRUD with RBAC and
+  last-owner protection, project and IO-point CRUD scoped to the active
+  organisation (cross-org ids → 404, unauthenticated → 401), tenant-isolation
+  tests, AI gateway interface + provider skeletons, Alembic migrations 0001
+  + 0002 (refresh tokens, invitations, audit, RLS policies), Next.js pages
+  with real login, auth context, protected routes, organisation switcher and
+  live project/IO/settings data, typed Zod API client, Vitest + Playwright
+  smoke tests, CI workflow (incl. a Playwright smoke job).
+- **Demo / labelled as such:** dashboard, project and IO-list data fall back
+  to clearly-labelled DEMO data only when the API is unreachable; the
+  documents page is still a demo listing (documents API is Phase 2).
+- **Not implemented yet (honest placeholders):** document upload/revisions
+  (Phase 2), rate limits on auth endpoints (Phase 2), password reset and
+  account lockout, refresh-token-family reuse detection, `FORCE RLS` for the
+  application role (Phase 6 hardening).
 - **Not configured:** no AI provider credentials are set; `/api/v1/ai/health`
   honestly reports all providers as `not_configured`, and provider adapters
   raise `NotConfiguredError` instead of making calls.
+- **Known deviation:** tokens are stored in `localStorage`, not in an
+  httpOnly cookie (see `IMPLEMENTATION_STATUS.md`); list endpoints return
+  bare JSON arrays, not the pagination envelope in `API_SPECIFICATION.md` §3.
 
-Interim tenant scoping: until real auth exists (Phase 1), tenant-scoped API
-routes require an `X-Organisation-Id` header (UUID). This is documented as
-interim in [docs/API_SPECIFICATION.md](docs/API_SPECIFICATION.md) and
-[docs/TENANT_SECURITY_DESIGN.md](docs/TENANT_SECURITY_DESIGN.md).
+Tenant scoping: every tenant request needs a `Bearer` JWT. The active
+organisation comes from the token's `org_id` claim (switch via
+`POST /api/v1/auth/switch-organisation`); `X-Organisation-Id` is only an
+organisation *selection* within an authenticated session, never
+authentication — the interim header-as-auth was removed in Phase 1.
 
 ## Documentation
 

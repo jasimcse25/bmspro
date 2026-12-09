@@ -17,7 +17,7 @@ export default function HomePage() {
   return (
     <div className="mx-auto max-w-5xl space-y-12 py-8">
       <section className="space-y-4">
-        <Badge variant="warning">Phase 0 — Frontend foundation</Badge>
+        <Badge variant="warning">Phase 1 — Auth + organisations live</Badge>
         <h1 className="text-4xl font-bold leading-tight tracking-tight text-slate-50 sm:text-5xl">
           Engineering workspace for building management systems.
         </h1>
@@ -27,12 +27,13 @@ export default function HomePage() {
           through a governed gateway.
         </p>
         <div className="flex flex-wrap gap-3">
-          <Button href="/dashboard" size="lg">Open dashboard (demo)</Button>
-          <Button href="/projects" size="lg" variant="outline">Browse demo projects</Button>
+          <Button href="/dashboard" size="lg">Open dashboard</Button>
+          <Button href="/login" size="lg" variant="outline">Sign in</Button>
         </div>
         <p className="text-sm text-slate-500">
-          Demo UI — authentication is not implemented yet, and dashboard data is clearly labelled
-          demo data.
+          Real JWT authentication is live in Phase 1 — sign in or register to use the workspace.
+          Dashboard, project and IO data come from the live API when signed in; clearly-labelled
+          demo data is shown only as a fallback when the API is unreachable.
         </p>
       </section>
 
@@ -84,8 +85,8 @@ export default function HomePage() {
           Backend API (built in parallel): <code className="font-mono text-slate-300">GET /health</code>,{" "}
           <code className="font-mono text-slate-300">GET /api/v1/health</code>,{" "}
           <code className="font-mono text-slate-300">GET /api/v1/organisations</code>, projects and IO
-          points scoped by the <code className="font-mono text-slate-300">X-Organisation-Id</code>{" "}
-          header, and <code className="font-mono text-slate-300">GET /api/v1/ai/health</code>.
+          points scoped to the signed-in user&apos;s active organisation (JWT Bearer token), and{" "}
+          <code className="font-mono text-slate-300">GET /api/v1/ai/health</code>.
         </p>
       </section>
     </div>

@@ -1,21 +1,40 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+# DATABASE_SCHEMA §6.3 point types; Phase 0 free-form values are still
+# accepted for compatibility and normalised by the service layer.
+POINT_TYPES = ("AI", "AO", "DI", "DO", "AV", "BV", "MV", "analog_input", "digital_input", "analog_output", "digital_output")
 
 
 class IoPointCreate(BaseModel):
-    name: str
-    point_type: str = "analog_input"
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=255)
+    tag: str | None = None
+    point_type: str = "AI"
+    controller_id: str | None = None
+    equipment_id: str | None = None
+    system_id: str | None = None
+    signal_type: str | None = None
+    engineering_unit: str | None = None
     unit: str | None = None
     description: str | None = None
-    project_id: str | None = None  # required for the flat POST; set from path on nested POST
+    is_critical: bool = False
 
 
 class IoPointUpdate(BaseModel):
-    name: str | None = None
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    tag: str | None = None
     point_type: str | None = None
+    controller_id: str | None = None
+    equipment_id: str | None = None
+    system_id: str | None = None
+    signal_type: str | None = None
+    engineering_unit: str | None = None
     unit: str | None = None
     description: str | None = None
+    is_critical: bool | None = None
 
 
 class IoPointRead(BaseModel):
@@ -24,8 +43,12 @@ class IoPointRead(BaseModel):
     organisation_id: str
     project_id: str
     name: str
+    tag: str | None = None
     point_type: str
+    signal_type: str | None = None
+    engineering_unit: str | None = None
     unit: str | None = None
     description: str | None = None
+    is_critical: bool = False
     created_at: datetime
     updated_at: datetime

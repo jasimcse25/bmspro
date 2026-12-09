@@ -21,8 +21,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
               <TopNav />
               <main className="flex-1 p-6">{children}</main>
               <footer className="border-t border-slate-800 px-6 py-4 text-xs text-slate-500">
-                BMS Engineering Pro AI — Phase 0 frontend foundation. Demo UI: authentication is not
-                implemented yet and data pages show labelled demo data.
+                BMS Engineering Pro AI — Phase 1. Real JWT authentication; data pages read the
+                live API when signed in and show clearly-labelled demo data only as a fallback
+                when the API is unreachable.
               </footer>
             </div>
           </div>

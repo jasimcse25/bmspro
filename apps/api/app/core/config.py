@@ -12,11 +12,23 @@ class Settings(BaseSettings):
     edition: str = "saas"  # saas | enterprise
     debug: bool = False
 
+    # Primary database is PostgreSQL (docker-compose / DEPLOYMENT_ARCHITECTURE).
+    # SQLite is only a documented fallback for local dev/tests without Postgres.
     database_url: str = "sqlite:///./bmspro.db"
     redis_url: str = "redis://localhost:6379/0"
     celery_broker_url: str = "redis://localhost:6379/0"
 
     secret_key: str = "change-me-in-production"
+
+    # --- Auth (Phase 1, gate decision §18 Q1: in-house JWT) ---
+    # AUTH_MODE is "jwt" (the only supported mode). The interim
+    # X-Organisation-Id header was removed in Phase 1; there is no interim
+    # mode any more.
+    auth_mode: str = "jwt"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 7
+    password_min_length: int = 10
+    jwt_algorithm: str = "HS256"
 
     # AI providers — empty means "not configured"; the gateway reports that
     # honestly and never makes a real call without credentials.

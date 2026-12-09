@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 0 — Architecture |
-| **Version** | 0.1.0 (Phase 0) |
+| **Status** | Phase 1 — Auth implemented (see §6); the rest of this spec is unchanged from Phase 0 |
+| **Version** | 0.2.0 (Phase 1) |
 | **API version** | `/api/v1/` |
 | **Backend** | FastAPI 0.115+, Pydantic 2.9+ (see `FINAL_ARCHITECTURE.md` §3) |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (stack, modules), `DATABASE_SCHEMA.md` (entities), `TENANT_SECURITY_DESIGN.md` (auth, RBAC, RLS), `AI_PROVIDER_ARCHITECTURE.md` (AI endpoints) |
@@ -102,22 +102,26 @@ Project-scoped resources also carry `project_id`. Resources that do not carry `o
   2. An explicit, validated organisation selection for the request (see §2.3), checked against the user's memberships.
 - A request for an organisation the user has no membership in returns `403` (`forbidden` / `not_a_member` — see §4).
 
-### 2.2 Interim auth — `X-Organisation-Id` (Phase 0 / Phase 1 only)
+### 2.2 Interim auth — `X-Organisation-Id` (REMOVED in Phase 1)
 
-> **This is an interim mechanism, not production auth.** Until real JWT auth lands in Phase 1, development and early integration may pass the active organisation as:
-> ```
-> X-Organisation-Id: <organisation_uuid>
-> ```
-> Rules for the interim period:
-> - The header is accepted **only** when the deployment is explicitly configured for interim mode (e.g. `AUTH_MODE=interim`, local/dev only). It must be **disabled by default** in staging/production.
-> - The header **is not authentication**. It identifies the organisation the caller claims to act in; it proves nothing about who the caller is. It must never be the sole gate in a production deployment.
-> - When JWT auth is implemented, the header is removed (or retained only as an explicit organisation *selection* within an already-authenticated token's memberships — see §2.3 — and documented as such). Phase 1's exit criteria include removing interim-mode acceptance from non-dev environments (see `IMPLEMENTATION_ROADMAP.md`).
-> - Every endpoint in §§7–31 that lists "Auth: JWT" also accepts the interim header in interim mode, with the same RBAC checks applied against a dev-seeded user. This document does not list the interim header per endpoint to avoid implying it is a permanent part of the contract.
+> **Phase 1 change (2026-12-09): the interim mechanism is gone.** Real JWT auth
+> is implemented (see §6) and `AUTH_MODE=jwt` is the only supported mode
+> (`apps/api/app/core/config.py` — there is no interim mode to enable).
+> `X-Organisation-Id` is **not** authentication and never was in a shipped
+> build; in Phase 1 it survives only as an organisation *selection* header
+> within an already-authenticated session (see §2.3), validated against the
+> caller's memberships (a header naming a non-member org returns `403`).
+> An unauthenticated request carrying only `X-Organisation-Id` returns
+> `401`. The Phase 1 exit criterion "interim header disabled outside dev"
+> is met by removal, not by a config flag — evidenced by
+> `tests/test_auth.py::test_me_without_token_is_401` and the live smoke in
+> `IMPLEMENTATION_STATUS.md`.
 
 ### 2.3 Tenant header / organisation selection
 
 - In production, the client does **not** need to send an organisation header when the token is single-organisation scoped.
 - When a user belongs to multiple organisations, the client selects the active organisation at login / in the UI; the backend records that selection in the token or session and validates it against `memberships` on every request. The exact mechanism (token claim vs. server-side session) is a Phase 1 decision; the API contract for the client is: *after login, the client sends the bearer token and the backend resolves the organisation; if the client wishes to switch organisations it calls the session/organisation-switch endpoint defined in Phase 1.*
+- **Phase 1 decision (2026-12-09):** the selection lives in the access token's `org_id` claim. `POST /api/v1/auth/switch-organisation` (§6) issues a fresh token pair scoped to the requested organisation (and revokes all existing refresh tokens). In addition, a request may send `X-Organisation-Id` to select a different one of the caller's memberships for that request only; the header is validated against memberships (`403` if not a member, `400` if not a UUID) and never overrides the token for authentication.
 - **Tenant isolation rule (binding):** No endpoint returns, lists, or mutates a record belonging to another organisation. A request that names an id belonging to another organisation returns `404` (not `403`) for item endpoints, so existence is not leaked — see `TENANT_SECURITY_DESIGN.md` §2. List endpoints silently scope to the active organisation.
 
 ### 2.4 Roles
@@ -141,7 +145,7 @@ GET /api/v1/projects?page=2&page_size=20
 | `page` | `1` | `>= 1` |
 | `page_size` | `20` | `1–100`; values above 100 are clamped to 100 (not an error) |
 
-**List envelope (fixed contract):**
+**List envelope (fixed contract — Phase 1 deviation, see below):**
 
 ```json
 {
@@ -152,6 +156,15 @@ GET /api/v1/projects?page=2&page_size=20
   "total_pages": 3
 }
 ```
+
+> **Phase 1 deviation (2026-12-09):** list endpoints currently return a **bare
+> JSON array**, not the envelope above. The envelope is the contract this
+> document states, but Phase 1 shipped bare arrays (matching the Phase 0
+> frontend client) and the frontend's Zod schemas validate arrays. Moving
+> list responses to the envelope is deferred work — it is a breaking change
+> for the Phase 1 frontend and must land with a client update, not silently.
+> Recorded here and in `IMPLEMENTATION_STATUS.md`, per the roadmap's
+> "docs follow code" rule.
 
 Cursor pagination (for high-volume lists such as `trend_series` and `audit_records` where it is specified) uses `cursor` (opaque, from the previous response's `next_cursor`) and `limit` (`1–100`, default `50`):
 
@@ -223,19 +236,32 @@ Validation errors return `400` in this API (not `422`); FastAPI's default `422` 
 
 ---
 
-## 6. Auth (Placeholder — Phase 1)
+## 6. Auth (Implemented — Phase 1)
 
-> **Phase 0 note:** Real auth is a Phase 1 deliverable. The endpoints below are the *reserved contract* Phase 1 must implement. They are not implemented in Phase 0 and must not be treated as working. The interim `X-Organisation-Id` mechanism (§2.2) is what exists until Phase 1 lands.
+> **Phase 1 (2026-12-09): real auth is implemented** — in-house JWT (gate
+> decision §18 Q1 of `FINAL_ARCHITECTURE.md`), bcrypt passwords (min 10
+> chars), 15-minute access tokens, rotating single-use refresh tokens
+> stored only as SHA-256 hashes (`refresh_tokens`), revoked on logout /
+> rotation / switch-organisation. Login returns the identical 401 message
+> for "unknown email" and "wrong password" (no account enumeration).
+> Refresh is rotation with reuse detection in the weak sense: presenting a
+> revoked/expired refresh token returns `401` (the presented token is
+> already revoked on first use, so a replay is rejected). Full reuse
+> detection (revoking the whole token family on replay) is not implemented
+> — recorded as a Phase 6 hardening item, not claimed here. Validation
+> errors are remapped to `400 validation_error` with `details.fields`
+> (see §4); the error envelope is implemented in `app/core/errors.py`.
 
 | Endpoint | Method | Auth | Request | Response | Roles |
 |---|---|---|---|---|---|
-| `/api/v1/auth/register` | POST | None | `{email, full_name, password, organisation_name?}` | `201` user + organisation (if created) | — |
-| `/api/v1/auth/login` | POST | None | `{email, password}` | `200 {access_token, token_type:"bearer", expires_in, user, organisations[]}` | — |
-| `/api/v1/auth/logout` | POST | JWT | — | `200 {}` (token invalidated per Phase 1 session design) | any |
-| `/api/v1/auth/me` | GET | JWT | — | `200` current user + memberships | any |
-| `/api/v1/auth/refresh` | POST | Refresh token* | `{refresh_token}` | `200 {access_token, …}` | any |
+| `/api/v1/auth/register` | POST | None | `{email, full_name, password, organisation_name?}` | `201` user + tokens + organisations (creates the org and an `owner` membership when `organisation_name` is given; registering with an invited email accepts the pending invitations) | — |
+| `/api/v1/auth/login` | POST | None | `{email, password}` | `200 {access_token, refresh_token, token_type:"bearer", expires_in, user, organisations[], active_organisation_id}` | — |
+| `/api/v1/auth/logout` | POST | JWT | `{refresh_token?}` (revokes that token, or all of the user's refresh tokens when omitted) | `200 {}` | any |
+| `/api/v1/auth/me` | GET | JWT | — | `200` current user + memberships + `active_organisation_id` (from the token's `org_id` claim when it names one of the user's orgs) | any |
+| `/api/v1/auth/refresh` | POST | Refresh token | `{refresh_token}` | `200 {access_token, refresh_token, …}` (new pair; the presented token is revoked) | any |
+| `/api/v1/auth/switch-organisation` | POST | JWT | `{organisation_id}` | `200` fresh token pair scoped to that organisation (all prior refresh tokens revoked). `403` when the caller is not a member. | any member of the target org |
 
-\* Whether refresh uses a separate token, a cookie, or rotation is a Phase 1 decision; the endpoint name and shape are reserved here. Password rules, lockout, and session handling are specified in `TENANT_SECURITY_DESIGN.md` §5.
+\* Password rules, lockout, and session handling are specified in `TENANT_SECURITY_DESIGN.md` §5. **Not implemented in Phase 1:** account lockout/throttling after failed logins, password reset, and refresh-token-family reuse detection — all recorded in `IMPLEMENTATION_STATUS.md` as known gaps for later phases.
 
 ---
 
@@ -289,7 +315,7 @@ Base: `/api/v1/organisations/{organisation_id}/memberships`.
 | Endpoint | Method | Auth / Roles | Description |
 |---|---|---|---|
 | `/api/v1/organisations/{organisation_id}/memberships` | GET | JWT; `owner`, `admin`, `engineer`, `qa`, `viewer` (any member) | List members of the organisation. Page-based. Filters: `role`, `search`. |
-| `/api/v1/organisations/{organisation_id}/memberships` | POST | JWT; `owner`, `admin` | Invite/add a member. Body: `{email, role}`. `201`. Creates an `invited` membership; invitation delivery is a Phase 1 concern. |
+| `/api/v1/organisations/{organisation_id}/memberships` | POST | JWT; `owner`, `admin` | Invite/add a member. Body: `{email, role}`. `201`. Creates an `invited` membership; invitation delivery is a Phase 1 concern. **Phase 1: no email is sent** — the invitation is recorded only (`email_sent: false`); the invitee registers with that email and the pending invitation is accepted on registration. |
 | `/api/v1/organisations/{organisation_id}/memberships/{membership_id}` | GET | JWT; any member | Get a membership. |
 | `/api/v1/organisations/{organisation_id}/memberships/{membership_id}` | PATCH | JWT; `owner`, `admin` | Change `role`. Audited (`role_change`). An `owner` cannot demote the last owner (returns `409`). |
 | `/api/v1/organisations/{organisation_id}/memberships/{membership_id}` | DELETE | JWT; `owner`, `admin` | Remove a member (soft-delete the membership). Cannot remove the last owner (`409`). |
@@ -754,10 +780,10 @@ Audit records are **read-only** via the API. There is no POST/PATCH/DELETE for a
 
 ## 33. Rate Limits and Idempotency
 
-- **Rate limits** (Phase 1 to fix numbers per deployment): per-user and per-organisation limits on auth endpoints (stricter) and on AI endpoints (quota + rate). Exceeding a limit returns `429 rate_limited` with a `Retry-After` header. Exact limits are deployment config, not part of this contract.
+- **Rate limits** (Phase 1 to fix numbers per deployment): per-user and per-organisation limits on auth endpoints (stricter) and on AI endpoints (quota + rate). Exceeding a limit returns `429 rate_limited` with a `Retry-After` header. Exact limits are deployment config, not part of this contract. **Phase 1 status: no rate limiting is implemented yet** — the `429` code exists in the error envelope but no limiter runs. Rate limits on auth endpoints are a Phase 2 deliverable (roadmap §4); recorded here, not claimed.
 - **Idempotency:** `POST` endpoints that create resources accept an optional `Idempotency-Key` header (Phase 1+). Replaying the same key within the retention window returns the original response instead of creating a duplicate. AI session creation and file uploads are the first endpoints where this matters; Phase 1 records which endpoints support it.
 - **Request ids:** Every response carries an `X-Request-Id` header; clients should include it in bug reports. Server logs include it on every line for that request.
 
 ---
 
-*End of API_SPECIFICATION.md — Phase 0, 2026-12-09.*
+*End of API_SPECIFICATION.md — Phase 1, 2026-12-09.*

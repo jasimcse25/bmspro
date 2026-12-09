@@ -171,6 +171,14 @@ Roles are **per-membership** (per organisation). A user can be an `engineer` in 
 - The application connects to Postgres as a dedicated **application role** (not a superuser, not the migration role).
 - The migration role (used by Alembic) is separate and is the only role that may run DDL.
 - Phase 1 must decide on `FORCE ROW LEVEL SECURITY` for the application role and record the decision. The recommended default is **enabled** for the application role, so even the table owner cannot bypass RLS by accident. If `FORCE RLS` is not enabled, the reason and the compensating control must be documented.
+- **Phase 1 decision (2026-12-09): `FORCE RLS` is NOT enabled** (migration
+  0002 header + `DATABASE_SCHEMA.md` §15.1). Reason: the app role is the
+  table owner in the current deployment model, and `FORCE RLS` for the
+  owner role needs a separate application-role split. Compensating control:
+  application-level `organisation_id` filtering on every query (enforced
+  by `resolve_tenant` / `require_roles` + the isolation tests) is the
+  isolation mechanism in Phase 1; RLS is defence-in-depth. The
+  application-role split + `FORCE RLS` is a Phase 6 hardening item.
 - A separate **bypass / admin role** exists only for migrations, seeding, and explicitly authorised operational tasks. It is never used by the API at runtime. Its use is audited at the infrastructure level.
 
 ### 4.3 What RLS is and is not
@@ -204,11 +212,55 @@ This section is the **target design for Phase 1**. Phase 0 does not implement au
 - **Logout** invalidates the refresh token / session server-side. Access tokens expire naturally (short lifetime); a denylist is used only if Phase 1 adopts one — do not assume a denylist exists.
 - **Session fixation / hijack mitigations:** tokens are bound to the session record where feasible; concurrent-session limits and "log out everywhere" are Phase 1+ features, not assumed in v1.
 
-### 5.3 Interim mode (Phase 0/1 only)
+### 5.3 Interim mode — REMOVED in Phase 1; Phase 1 decisions (2026-12-09)
 
-- The `X-Organisation-Id` interim header (`API_SPECIFICATION.md` §2.2) is accepted **only** when `AUTH_MODE=interim` is explicitly set (local/dev). It is disabled by default in staging/production.
-- Interim mode must never be enabled in a deployment holding real customer data.
-- Phase 1 exit criteria include: JWT auth live, interim mode disabled outside dev, and a test proving an unauthenticated request to a tenant endpoint returns `401`.
+- The `X-Organisation-Id` interim header (`API_SPECIFICATION.md` §2.2) is
+  **removed as authentication in Phase 1** — there is no interim mode to
+  enable (`AUTH_MODE=jwt` is the only mode; no interim config exists).
+  The header survives only as an organisation *selection* within an
+  authenticated session, validated against memberships. The Phase 1 exit
+  criterion "interim header disabled outside dev" is met by removal, and
+  the test proving an unauthenticated request returns `401` is
+  `tests/test_auth.py::test_me_without_token_is_401` plus the live smoke
+  in `IMPLEMENTATION_STATUS.md`.
+
+Decisions closing the open items in §§5.1–5.2:
+
+- **Hash: bcrypt** (bcrypt 4.1.3, pinned). Argon2id was preferred in §5.1;
+  bcrypt is the verified Phase 1 choice (`app/core/security.py`).
+- **Password policy:** minimum 10 characters (enforced on register).
+  Breached-password check: not implemented. **Lockout/throttling after
+  failed logins: not implemented** (no limiter runs in Phase 1) — a
+  Phase 2 item with the rate limits; the login error is identical for
+  unknown email / wrong password so the endpoint does not enable
+  enumeration.
+- **Access tokens:** JWT, 15 minutes, HS256, claims `sub`, `org_id`,
+  `type="access"`, `iat`, `exp`, `jti`. Signed with `SECRET_KEY` from the
+  environment (placeholder `change-me-in-production` in `.env.example` —
+  must be changed in any real deployment).
+- **Refresh:** rotating, single-use refresh tokens stored only as SHA-256
+  hashes in `refresh_tokens`; revoked on logout, on rotation, on
+  organisation switch, and (all tokens) on logout-without-token. Replay of
+  a revoked token returns `401`. Full token-family reuse detection is not
+  implemented (Phase 6 hardening).
+- **Password reset:** not implemented in Phase 1 (no email sending exists
+  yet). No reset endpoint is exposed.
+- **Web sessions / token storage — KNOWN DEVIATION from §5.2:** §5.2 says
+  "No token material in `localStorage`" and prefers `HttpOnly` cookies.
+  Phase 1 stores the access + refresh tokens in `localStorage`
+  (`apps/web/lib/tokens.ts`, keys `bmspro.access_token` /
+  `bmspro.refresh_token`) because the frontend talks directly to the
+  FastAPI backend and no Next.js API proxy exists yet. This is recorded
+  here and in `IMPLEMENTATION_STATUS.md` as a known deviation, with the
+  compensating controls (15-minute access tokens, rotating refresh
+  tokens, revocation on logout) and the fix (httpOnly-cookie proxy via
+  Next.js route handlers) assigned to Phase 2 hardening. Do not claim
+  Phase 1 token storage is httpOnly.
+- **Protected-route guard:** the frontend redirects unauthenticated users
+  to `/login` client-side (`lib/auth.tsx::useRequireAuth`). That is a UX
+  guard only; the security boundary is the backend (401 on every
+  unauthenticated tenant request). Pages may briefly show a "Checking
+  sign-in…" state while `/me` loads; they show no data in that window.
 
 ### 5.4 Authorisation flow (per request)
 
@@ -370,7 +422,7 @@ Phase 0 states the outline only; a full runbook is a Phase 6 deliverable.
 | Phase | Security deliverable |
 |---|---|
 | Phase 0 | This document; threat model; RBAC matrix; RLS design; isolation test plan (§9). **Gate:** approval before Phase 1. |
-| Phase 1 | JWT auth, RBAC enforcement, `organisation_id` filtering everywhere, RLS enabled, isolation suite green, interim header disabled outside dev, secrets via env/secret store. |
+| Phase 1 | JWT auth, RBAC enforcement, `organisation_id` filtering everywhere, RLS enabled, isolation suite green, interim header disabled outside dev, secrets via env/secret store. **Phase 1 outcome (2026-12-09):** JWT auth + RBAC + filtering + RLS policies (migration 0002) are implemented and the HTTP isolation tests are green (38 backend tests); the interim header is removed (not merely disabled). **Not met in full:** RLS *execution* (T-11/T-12) is not verified — no Postgres in the dev VM, so the RLS tests assert migration SQL/linearity only; `docker compose up` was never run (no Docker in the VM); rate limits on auth endpoints are deferred to Phase 2. See `IMPLEMENTATION_STATUS.md` for the exact evidence and the carry-over items. |
 | Phase 2 | Upload validation, export scoping, audit for document/download events, rate limits on auth. |
 | Phase 3 | AI privacy gate enforced and tested; AI sessions/audit; no provider call without authorisation. |
 | Phase 4 | Offline-tool file validation; no live network path introduced without a security review. |
