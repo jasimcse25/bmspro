@@ -2169,3 +2169,15 @@ built.
   non-superuser `bmspro` user, 0001→0006 clean, 29 tables, boolean
   default confirmed `false` — this proves the 0004 fix), frontend
   `tsc --noEmit` clean, Vitest **75/75**.
+
+## Published to GitHub — Phase 5 (2026-12-09)
+
+- **Phase 5 snapshot commit:** `54fbb22d51ee5e88a1f419218b17c153fd035f6a`
+  (235 files, `.github/workflows/ci.yml` excluded — API 403 for workflow
+  files, as in Phases 0–4 — and `apps/api/.env` excluded, gitignored).
+  Verified on GitHub: migration `0007`, `IMPLEMENTATION_STATUS.md`
+  present at that commit. Parent independently re-verified before
+  pushing: backend pytest **156 passed**, Alembic head `0007` on SQLite
+  AND on real PostgreSQL 16.16 (scratch DB owned by the non-superuser
+  `bmspro` user, 0001→0007 clean, 39 tables), frontend `tsc --noEmit`
+  clean, Vitest **102/102**.
