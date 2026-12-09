@@ -1,0 +1,914 @@
+# BMS Engineering Pro AI — Database Schema
+
+| Field | Value |
+|---|---|
+| **Date** | 2026-12-09 |
+| **Status** | Phase 0 — Architecture |
+| **Version** | 0.1.0 (Phase 0) |
+| **Database** | PostgreSQL 16 |
+| **ORM / Migrations** | SQLAlchemy 2.0, Alembic 1.13+ |
+| **Companion docs** | `FINAL_ARCHITECTURE.md` (product/stack), `TENANT_SECURITY_DESIGN.md` (RLS, RBAC), `API_SPECIFICATION.md` (how these tables are exposed) |
+
+> All tables in this document are part of the single shared schema used by **both** editions (SaaS and Enterprise Private Cloud). Enterprise isolation is by separate database per deployment, not by a different schema — see `FINAL_ARCHITECTURE.md` §2 and `DEPLOYMENT_ARCHITECTURE.md`.
+
+---
+
+## Table of Contents
+
+1. [Conventions](#1-conventions)
+2. [Entity-Relationship Overview](#2-entity-relationship-overview)
+3. [Core / Identity Tables](#3-core--identity-tables)
+4. [Organisation and Project Tables](#4-organisation-and-project-tables)
+5. [Document Tables](#5-document-tables)
+6. [IO Engineering Tables](#6-io-engineering-tables)
+7. [Requirements, SDS/SOO, and HLC Tables](#7-requirements-sdssoo-and-hlc-tables)
+8. [Testing Tables (FAT/SFAT, SAT)](#8-testing-tables-fatsfat-sat)
+9. [HVAC, Protocol, Siemens, and Desigo Tables](#9-hvac-protocol-siemens-and-desigo-tables)
+10. [Graphics, Alarms, and Trends Tables](#10-graphics-alarms-and-trends-tables)
+11. [QA/QC, Handover, and Reporting Tables](#11-qaqc-handover-and-reporting-tables)
+12. [AI Tables](#12-ai-tables)
+13. [Billing Tables](#13-billing-tables)
+14. [Audit Table](#14-audit-table)
+15. [Row-Level Security (RLS) Notes](#15-row-level-security-rls-notes)
+16. [Migration Strategy](#16-migration-strategy)
+17. [Seeding and Reference Data](#17-seeding-and-reference-data)
+18. [Schema Change Checklist](#18-schema-change-checklist)
+
+---
+
+## 1. Conventions
+
+### 1.1 Universal rules
+
+| Rule | Detail |
+|---|---|
+| Primary keys | `id UUID PRIMARY KEY DEFAULT gen_random_uuid()` on every table. `pgcrypto` (or Postgres 16 built-in `gen_random_uuid()`) is enabled in the initial migration. Sequential ids are never exposed. |
+| Audit fields | Every tenant table has `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`, `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`, `created_by UUID NULL REFERENCES users(id) ON DELETE SET NULL` (nullable for system/seed actions). `updated_at` is maintained by application code and/or a trigger; Phase 1 must pick one mechanism and use it everywhere. |
+| Soft delete | `deleted_at TIMESTAMPTZ NULL` where listed as "soft-delete: yes" below. Soft-deleted rows are excluded from all list queries by default and are restorable by an admin. Hard delete is used only where listed, and only via a privileged operation. |
+| Tenant scoping | Every tenant-owned table carries `organisation_id UUID NOT NULL REFERENCES organisations(id) ON DELETE CASCADE` **directly**, except the child tables listed in §1.3, which carry it transitively via a project FK. Direct `organisation_id` is the default; exceptions need a comment in the migration. |
+| Timestamps | `TIMESTAMPTZ` everywhere. Application code stores UTC; presentation converts to the user's timezone. |
+| Text | `TEXT` for free text, `VARCHAR(n)` only where a real length limit is a domain rule. |
+| Enums | Postgres `ENUM` types for small, stable value sets (status, test type, role); a `CHECK` constraint or a lookup table where the set is expected to grow. New enum values require a migration. |
+| JSON | `JSONB` for genuinely schemaless payloads only (e.g. `metadata`, provider raw usage). Anything queried regularly or needing a FK gets a real column/table. |
+| Money | `NUMERIC(19,4)` for amounts; currency as ISO 4217 `CHAR(3)`. Cost estimates from AI usage are `NUMERIC(19,6)` (see §12). |
+| Foreign keys | Real FKs everywhere. `ON DELETE` is stated per table below. `RESTRICT` is the default for master/reference data; `CASCADE` only where the child has no meaning without the parent. |
+| Indexes | Every FK used in a list/filter query is indexed. `organisation_id` is indexed on every table that carries it. Composite indexes follow the common query pattern `(organisation_id, <parent_id>, created_at DESC)` or similar. |
+| Uniqueness | Declared as `UNIQUE` constraints in the schema, not enforced only in application code. |
+| Naming | Tables: plural `snake_case` (`io_points`). Columns: `snake_case`. FK columns: `<referenced_table_singular>_id` (e.g. `project_id`, `organisation_id`). Junction tables: `<a>_<b>` (e.g. none required in v1 beyond `memberships`). |
+
+### 1.2 Status / enum types (defined in the initial migration)
+
+```sql
+CREATE TYPE user_status AS ENUM ('active', 'invited', 'suspended', 'deleted');
+CREATE TYPE membership_role AS ENUM ('owner', 'admin', 'engineer', 'qa', 'viewer', 'billing_admin');
+CREATE TYPE project_status AS ENUM ('draft', 'active', 'on_hold', 'completed', 'archived');
+CREATE TYPE document_status AS ENUM ('draft', 'in_review', 'approved', 'superseded', 'archived');
+CREATE TYPE requirement_status AS ENUM ('draft', 'in_review', 'approved', 'implemented', 'verified', 'rejected');
+CREATE TYPE test_type AS ENUM ('fat', 'sfat', 'sat');
+CREATE TYPE test_case_status AS ENUM ('draft', 'ready', 'deprecated');
+CREATE TYPE test_execution_status AS ENUM ('not_run', 'in_progress', 'passed', 'failed', 'blocked', 'skipped');
+CREATE TYPE alarm_severity AS ENUM ('critical', 'high', 'medium', 'low', 'info');
+CREATE TYPE alarm_state AS ENUM ('active', 'acknowledged', 'resolved', 'suppressed');
+CREATE TYPE issue_status AS ENUM ('open', 'in_progress', 'resolved', 'verified', 'closed', 'rejected');
+CREATE TYPE issue_severity AS ENUM ('critical', 'major', 'minor', 'observation');
+CREATE TYPE handover_status AS ENUM ('draft', 'in_review', 'ready', 'signed_off', 'rejected');
+CREATE TYPE ai_session_status AS ENUM ('running', 'completed', 'failed', 'cancelled');
+CREATE TYPE subscription_status AS ENUM ('trialing', 'active', 'past_due', 'cancelled', 'expired');
+CREATE TYPE audit_action AS ENUM ('create', 'read', 'update', 'delete', 'login', 'logout',
+  'export', 'ai_call', 'role_change', 'entitlement_change', 'restore');
+```
+
+> Role semantics are defined in `TENANT_SECURITY_DESIGN.md` §3. The enum above is the storage representation; the API exposes the same strings.
+
+### 1.3 Tenant-scoping exceptions (transitive `organisation_id`)
+
+The following child tables do **not** carry `organisation_id` directly. They are scoped through their parent, and the application must always join through the parent and filter by the parent's `organisation_id`. RLS policies for these tables (see §15) join to the parent. This exception exists only to avoid redundant denormalised columns on high-volume, strictly project-owned children; if a query pattern ever needs to filter these tables by organisation without joining the parent, the exception must be revisited and `organisation_id` added by migration.
+
+| Table | Scoped via |
+|---|---|
+| `document_revisions` | `documents.organisation_id` via `document_id` |
+| `test_executions` | `test_cases` → `projects.organisation_id` via `test_case_id` |
+| `trend_series` (raw series rows, if stored in Postgres) | `trends` → `projects.organisation_id` via `trend_id` |
+
+All other tables in this document carry `organisation_id` directly. No other exceptions are permitted in Phase 1 without a recorded decision.
+
+---
+
+## 2. Entity-Relationship Overview
+
+```
+organisations ──< memberships >── users
+     │                 │
+     │                 └── (roles: owner/admin/engineer/qa/viewer/billing_admin)
+     │
+     ├──< projects ──< buildings
+     │       │  └─< systems ──< equipment ──< controllers ──< io_points
+     │       │  └─< documents ──< document_revisions
+     │       │  └─< requirements
+     │       │  └─< control_sequences ──< hlc_records
+     │       │  └─< test_cases ──< test_executions
+     │       │  └─< hvac_profiles, bacnet_mappings, modbus_mappings,
+     │       │      siemens_items, desigo_items
+     │       │  └─< graphics, alarms, trends ──< trend_series
+     │       │  └─< qa_qc_issues, handover_packages
+     │       │  └─< ai_sessions ──< ai_usage_records
+     │       │  └─< reports
+     │       │
+     │       └── (every project child carries organisation_id)
+     │
+     ├──< subscription_records
+     └──< audit_records (also global: user-level events with organisation_id nullable)
+users ──< ai_sessions (as requester)
+```
+
+**Cardinalities (summary):** One organisation has many users (via memberships), many projects, and at most one *active* subscription record at a time (history is retained). One project has many buildings, systems, documents, requirements, sequences, test cases, graphics, alarms, trends, issues, and handover packages. One system has many equipment items; one equipment item has many controllers (or controllers belong to equipment — see §6); one controller has many IO points. One document has many revisions. One test case has many executions. One AI session has many usage records (one per provider call).
+
+---
+
+## 3. Core / Identity Tables
+
+### 3.1 `users`
+
+One row per human user. A user may belong to multiple organisations (via `memberships`). Authentication credentials are stored here in Phase 1's auth design; password hashes must use a modern adaptive hash (Argon2id preferred, bcrypt acceptable) — the exact choice is a Phase 1 decision and must be recorded.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK, `DEFAULT gen_random_uuid()` |
+| `email` | CITEXT (or `TEXT` with lower-case unique index) | `NOT NULL`, unique (case-insensitive). Login identifier. |
+| `full_name` | TEXT | `NOT NULL` |
+| `password_hash` | TEXT | `NULL` allowed only for SSO/invited users without a password yet; never return in API responses. |
+| `status` | `user_status` | `NOT NULL DEFAULT 'invited'` |
+| `last_login_at` | TIMESTAMPTZ | NULL |
+| `created_at` / `updated_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
+| `created_by` | UUID → `users(id)` | NULL for self-registration / seed |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `UNIQUE (email)` (case-insensitive), `idx_users_status (status)`.
+**RLS:** Users are readable by members of a shared organisation (for member lists) and by themselves; see `TENANT_SECURITY_DESIGN.md` §4. A user row itself has no `organisation_id` (a user spans organisations); scoping is via `memberships`.
+
+### 3.2 `memberships`
+
+Junction: user ↔ organisation, with a role. This is the RBAC anchor.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `user_id` | UUID → `users(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `role` | `membership_role` | `NOT NULL` |
+| `invited_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `invited_at` | TIMESTAMPTZ | NULL |
+| `accepted_at` | TIMESTAMPTZ | NULL |
+| `created_at` / `updated_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
+| `created_by` | UUID → `users(id)` | NULL |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** (removing a member soft-deletes the membership; re-invite restores it) |
+
+**Constraints:** `UNIQUE (organisation_id, user_id)` where `deleted_at IS NULL` (partial unique index — a user has at most one active membership per organisation).
+**Indexes:** `idx_memberships_org (organisation_id)`, `idx_memberships_user (user_id)`, `idx_memberships_org_user (organisation_id, user_id)`.
+
+### 3.3 `roles` — representation note
+
+Roles are stored as the `membership_role` enum on `memberships` (see §3.2). There is **no separate `roles` table in v1**. If per-organisation custom roles are ever required, that is a schema change (new `roles` + `role_permissions` tables) and must go through the Phase 6 / later-roadmap process — it is not assumed here. The entity list in `FINAL_ARCHITECTURE.md` names "Roles" as a concept; this section documents that the concept is realised as the enum on `memberships` in v1.
+
+---
+
+## 4. Organisation and Project Tables
+
+### 4.1 `organisations`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `name` | TEXT | `NOT NULL` |
+| `slug` | TEXT | `NOT NULL`, unique. URL-safe identifier, generated from name. |
+| `edition` | TEXT | `NOT NULL DEFAULT 'saas'`, `CHECK (edition IN ('saas','enterprise'))` — deployment edition this org belongs to; informational, the deployment itself is selected by config (see `FINAL_ARCHITECTURE.md` §7). |
+| `entitlements` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` — feature flags / limits (max projects, max seats, AI quota, enabled modules). Server-enforced; see `TENANT_SECURITY_DESIGN.md`. |
+| `ai_consent_external_providers` | BOOLEAN | `NOT NULL DEFAULT FALSE` — organisation-level authorisation to send documents/content to external AI providers. The AI privacy gate reads this (see `AI_PROVIDER_ARCHITECTURE.md` §7). |
+| `data_retention_days` | INTEGER | NULL = platform default; Enterprise may set per deployment. |
+| `created_at` / `updated_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
+| `created_by` | UUID → `users(id)` | NULL |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** (organisation deletion is a privileged, audited operation; data is retained per retention policy before hard purge) |
+
+**Indexes:** `UNIQUE (slug)`, `idx_organisations_name (name)`.
+
+### 4.2 `projects`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `name` | TEXT | `NOT NULL` |
+| `code` | TEXT | NULL — customer project code / reference. Unique per organisation (see below). |
+| `description` | TEXT | NULL |
+| `status` | `project_status` | `NOT NULL DEFAULT 'draft'` |
+| `client_name` | TEXT | NULL |
+| `site_address` | TEXT | NULL |
+| `started_at` / `target_completion_at` | DATE | NULL |
+| `created_at` / `updated_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
+| `created_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Constraints:** `UNIQUE (organisation_id, code)` where `code IS NOT NULL AND deleted_at IS NULL`.
+**Indexes:** `idx_projects_org (organisation_id)`, `idx_projects_org_status (organisation_id, status)`, `idx_projects_org_created (organisation_id, created_at DESC)`.
+
+### 4.3 `buildings`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `name` | TEXT | `NOT NULL` |
+| `code` | TEXT | NULL |
+| `address` | TEXT | NULL |
+| `floors` | INTEGER | NULL, `CHECK (floors IS NULL OR floors >= 0)` |
+| `floor_area_m2` | NUMERIC(12,2) | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_buildings_org (organisation_id)`, `idx_buildings_project (project_id)`, `UNIQUE (project_id, code)` where `code IS NOT NULL AND deleted_at IS NULL`.
+
+### 4.4 `systems`
+
+A "system" is a BMS/HVAC system within a project (e.g. AHU system, chilled-water system). Optionally linked to a building.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `building_id` | UUID → `buildings(id)` | NULL, `ON DELETE SET NULL` |
+| `name` | TEXT | `NOT NULL` |
+| `system_type` | TEXT | `NOT NULL` — e.g. `hvac`, `chilled_water`, `ahu`, `lighting`, `access`, `other`. A `CHECK` or enum is a Phase 1 decision; free text with an API-validated allowlist is acceptable in v1. |
+| `description` | TEXT | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_systems_org (organisation_id)`, `idx_systems_project (project_id)`, `idx_systems_building (building_id)`.
+
+---
+
+## 5. Document Tables
+
+Original files live in S3-compatible object storage. Postgres stores metadata, the storage key, and the hash. **Never store file bytes in Postgres.**
+
+### 5.1 `documents`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `title` | TEXT | `NOT NULL` |
+| `document_type` | TEXT | `NOT NULL` — e.g. `specification`, `drawing`, `datasheet`, `sequence`, `manual`, `report`, `other`. API-validated allowlist in v1. |
+| `status` | `document_status` | `NOT NULL DEFAULT 'draft'` |
+| `current_revision_id` | UUID → `document_revisions(id)` | NULL — set after the first revision is created; `ON DELETE SET NULL`. Deferred FK (created after revisions table). |
+| `storage_key` | TEXT | NULL until the first file is uploaded; tenant-prefixed (`org/<organisation_id>/projects/<project_id>/documents/<document_id>/…`). |
+| `content_hash_sha256` | CHAR(64) | NULL until upload; used for duplicate detection (see §5.3). |
+| `file_size_bytes` | BIGINT | NULL, `CHECK (file_size_bytes IS NULL OR file_size_bytes >= 0)` |
+| `mime_type` | TEXT | NULL |
+| `metadata` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` — extracted metadata (author, pages, source) |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** (storage object is removed only by a retention/GC job, not by the API delete) |
+
+**Indexes:** `idx_documents_org (organisation_id)`, `idx_documents_project (project_id)`, `idx_documents_project_status (project_id, status)`, `idx_documents_hash (content_hash_sha256)` (for duplicate detection within an organisation — queries always add `organisation_id`).
+
+### 5.2 `document_revisions`
+
+One row per uploaded version of a document. Scoped transitively via `documents` (§1.3).
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `document_id` | UUID → `documents(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `revision_number` | INTEGER | `NOT NULL`, `CHECK (revision_number >= 1)` |
+| `storage_key` | TEXT | `NOT NULL` — object-storage key for this revision's file |
+| `content_hash_sha256` | CHAR(64) | `NOT NULL` |
+| `file_size_bytes` | BIGINT | `NOT NULL`, `CHECK (file_size_bytes >= 0)` |
+| `mime_type` | TEXT | NULL |
+| `change_note` | TEXT | NULL |
+| `created_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
+| `created_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `updated_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` (revisions are immutable in practice; `updated_at` is retained for uniformity) |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **no** (revisions are immutable history; removal is via document deletion / retention only) |
+
+**Constraints:** `UNIQUE (document_id, revision_number)`.
+**Indexes:** `idx_doc_revisions_doc (document_id, revision_number DESC)`.
+
+### 5.3 Duplicate detection
+
+Before creating a revision, the service computes the SHA-256 of the uploaded file and queries `documents` (and `document_revisions`) for the same `organisation_id` + `content_hash_sha256`. On a match the API returns the existing document/revision (or a `409` with the duplicate's id, per `API_SPECIFICATION.md`) instead of storing a second copy. The hash is never treated as proof of identical *meaning* — only of identical bytes.
+
+---
+
+## 6. IO Engineering Tables
+
+### 6.1 `equipment`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `system_id` | UUID → `systems(id)` | NULL, `ON DELETE SET NULL` |
+| `building_id` | UUID → `buildings(id)` | NULL, `ON DELETE SET NULL` |
+| `name` | TEXT | `NOT NULL` |
+| `tag` | TEXT | NULL — equipment tag (e.g. `AHU-01`). Unique per project where set. |
+| `equipment_type` | TEXT | `NOT NULL` — e.g. `ahu`, `chiller`, `pump`, `fan`, `vav`, `sensor`, `other` (API-validated allowlist in v1) |
+| `manufacturer` | TEXT | NULL |
+| `model` | TEXT | NULL |
+| `location` | TEXT | NULL |
+| `metadata` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Constraints:** `UNIQUE (project_id, tag)` where `tag IS NOT NULL AND deleted_at IS NULL`.
+**Indexes:** `idx_equipment_org (organisation_id)`, `idx_equipment_project (project_id)`, `idx_equipment_system (system_id)`.
+
+### 6.2 `controllers`
+
+A controller belongs to a project and, where known, to an equipment item and a system.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `equipment_id` | UUID → `equipment(id)` | NULL, `ON DELETE SET NULL` |
+| `system_id` | UUID → `systems(id)` | NULL, `ON DELETE SET NULL` |
+| `name` | TEXT | `NOT NULL` |
+| `controller_type` | TEXT | `NOT NULL` — e.g. `ddc`, `plc`, `room_controller`, `other` (API-validated allowlist in v1) |
+| `vendor` | TEXT | NULL — e.g. `Siemens`, `Honeywell`, `Schneider`, `other` |
+| `model` | TEXT | NULL |
+| `firmware_version` | TEXT | NULL |
+| `network_address` | TEXT | NULL — informational only in the MVP (no live connection is made from it) |
+| `metadata` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_controllers_org (organisation_id)`, `idx_controllers_project (project_id)`, `idx_controllers_equipment (equipment_id)`.
+
+### 6.3 `io_points`
+
+The IO point list. Each point belongs to a controller (where known) and to equipment/system/project.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `controller_id` | UUID → `controllers(id)` | NULL, `ON DELETE SET NULL` |
+| `equipment_id` | UUID → `equipment(id)` | NULL, `ON DELETE SET NULL` |
+| `system_id` | UUID → `systems(id)` | NULL, `ON DELETE SET NULL` |
+| `name` | TEXT | `NOT NULL` |
+| `tag` | TEXT | `NOT NULL` — point tag, unique per project (see below) |
+| `point_type` | TEXT | `NOT NULL`, `CHECK (point_type IN ('AI','AO','DI','DO','AV','BV','MV'))` — analogue/digital input/output, value points |
+| `signal_type` | TEXT | NULL — e.g. `0-10V`, `4-20mA`, `dry_contact`, `modbus`, `bacnet` |
+| `engineering_unit` | TEXT | NULL — e.g. `°C`, `%`, `Pa`, `kW` |
+| `description` | TEXT | NULL |
+| `is_critical` | BOOLEAN | `NOT NULL DEFAULT FALSE` |
+| `metadata` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Constraints:** `UNIQUE (project_id, tag)` where `deleted_at IS NULL`.
+**Indexes:** `idx_io_points_org (organisation_id)`, `idx_io_points_project (project_id)`, `idx_io_points_controller (controller_id)`, `idx_io_points_equipment (equipment_id)`, `idx_io_points_project_type (project_id, point_type)`.
+
+---
+
+## 7. Requirements, SDS/SOO, and HLC Tables
+
+### 7.1 `requirements`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `source_document_id` | UUID → `documents(id)` | NULL, `ON DELETE SET NULL` — document the requirement was extracted from (AI or manual) |
+| `reference` | TEXT | `NOT NULL` — human reference, e.g. `REQ-001`. Unique per project. |
+| `title` | TEXT | `NOT NULL` |
+| `description` | TEXT | NULL |
+| `category` | TEXT | NULL — e.g. `functional`, `performance`, `safety`, `interface`, `other` |
+| `priority` | TEXT | NULL, `CHECK (priority IS NULL OR priority IN ('critical','high','medium','low'))` |
+| `status` | `requirement_status` | `NOT NULL DEFAULT 'draft'` |
+| `ai_extracted` | BOOLEAN | `NOT NULL DEFAULT FALSE` — TRUE if created by AI extraction; always requires human review (see `AI_PROVIDER_ARCHITECTURE.md`) |
+| `ai_session_id` | UUID → `ai_sessions(id)` | NULL, `ON DELETE SET NULL` |
+| `verified_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `verified_at` | TIMESTAMPTZ | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Constraints:** `UNIQUE (project_id, reference)` where `deleted_at IS NULL`.
+**Indexes:** `idx_requirements_org (organisation_id)`, `idx_requirements_project (project_id)`, `idx_requirements_project_status (project_id, status)`, `idx_requirements_source_doc (source_document_id)`.
+
+### 7.2 `control_sequences`
+
+SDS (Sequence Description) / SOO (Sequence of Operation) records. One row per sequence (per version — see `version`).
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `system_id` | UUID → `systems(id)` | NULL, `ON DELETE SET NULL` |
+| `reference` | TEXT | `NOT NULL` — e.g. `SEQ-AHU-01`. Unique per project per version-set (see below). |
+| `title` | TEXT | `NOT NULL` |
+| `sequence_type` | TEXT | `NOT NULL`, `CHECK (sequence_type IN ('sds','soo'))` |
+| `version` | INTEGER | `NOT NULL DEFAULT 1`, `CHECK (version >= 1)` |
+| `content` | TEXT | `NOT NULL` — the sequence text (Markdown/plain text in v1) |
+| `status` | `document_status` | `NOT NULL DEFAULT 'draft'` — reuses the document lifecycle (draft → in_review → approved → superseded) |
+| `source_document_id` | UUID → `documents(id)` | NULL, `ON DELETE SET NULL` |
+| `ai_generated` | BOOLEAN | `NOT NULL DEFAULT FALSE` — TRUE if drafted by AI; requires human review |
+| `ai_session_id` | UUID → `ai_sessions(id)` | NULL, `ON DELETE SET NULL` |
+| `approved_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `approved_at` | TIMESTAMPTZ | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Constraints:** `UNIQUE (project_id, reference, version)` where `deleted_at IS NULL`.
+**Indexes:** `idx_sequences_org (organisation_id)`, `idx_sequences_project (project_id)`, `idx_sequences_project_ref (project_id, reference, version DESC)`.
+
+### 7.3 `hlc_records`
+
+HLC records. (Confirm the exact expansion of "HLC" at the Phase 0 gate — see `FINAL_ARCHITECTURE.md` §18, question 4. In this schema HLC is a high-level check/logic record linked to a control sequence and to IO points; if the gate revises the meaning, this table's columns are revised by migration before Phase 3, not by silent reinterpretation.)
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `control_sequence_id` | UUID → `control_sequences(id)` | NULL, `ON DELETE SET NULL` |
+| `reference` | TEXT | `NOT NULL` — e.g. `HLC-001`. Unique per project. |
+| `title` | TEXT | `NOT NULL` |
+| `description` | TEXT | NULL |
+| `check_type` | TEXT | NULL — e.g. `logic`, `interlock`, `alarm`, `energy`, `other` |
+| `status` | `issue_status` | `NOT NULL DEFAULT 'open'` — reuses the issue lifecycle |
+| `result` | TEXT | NULL — outcome / notes of the check |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Constraints:** `UNIQUE (project_id, reference)` where `deleted_at IS NULL`.
+**Indexes:** `idx_hlc_org (organisation_id)`, `idx_hlc_project (project_id)`, `idx_hlc_sequence (control_sequence_id)`.
+
+**Link table `hlc_io_points`** (many-to-many: an HLC record may reference many IO points):
+
+| Column | Type | Constraints |
+|---|---|---|
+| `hlc_record_id` | UUID → `hlc_records(id)` | PK part 1, `ON DELETE CASCADE` |
+| `io_point_id` | UUID → `io_points(id)` | PK part 2, `ON DELETE CASCADE` |
+| `created_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
+
+PK: `(hlc_record_id, io_point_id)`. No `organisation_id` on the link table — scoping is via the joined parents; queries must join through `hlc_records` and filter by its `organisation_id`.
+
+---
+
+## 8. Testing Tables (FAT/SFAT, SAT)
+
+### 8.1 `test_cases`
+
+One table for FAT, SFAT, and SAT, discriminated by `test_type`. A test case belongs to a project and may link to requirements and IO points.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `test_type` | `test_type` | `NOT NULL` — `fat`, `sfat`, or `sat` |
+| `reference` | TEXT | `NOT NULL` — e.g. `FAT-001`, `SAT-014`. Unique per project + test_type. |
+| `title` | TEXT | `NOT NULL` |
+| `description` | TEXT | NULL |
+| `preconditions` | TEXT | NULL |
+| `steps` | JSONB | `NOT NULL DEFAULT '[]'::jsonb` — ordered list of step objects `{step, action, expected}` |
+| `expected_result` | TEXT | NULL |
+| `status` | `test_case_status` | `NOT NULL DEFAULT 'draft'` |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Constraints:** `UNIQUE (project_id, test_type, reference)` where `deleted_at IS NULL`.
+**Indexes:** `idx_test_cases_org (organisation_id)`, `idx_test_cases_project (project_id)`, `idx_test_cases_project_type (project_id, test_type)`.
+
+**Link tables:** `test_case_requirements (test_case_id, requirement_id)` and `test_case_io_points (test_case_id, io_point_id)` — both composite PKs, `ON DELETE CASCADE` on both sides, `created_at` only, no `organisation_id` (scoped via `test_cases`).
+
+### 8.2 `test_executions`
+
+One row per run of a test case. Scoped transitively via `test_cases` (§1.3). Executions are **immutable history** — a failed run is not edited, a new execution is created.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `test_case_id` | UUID → `test_cases(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `executed_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `status` | `test_execution_status` | `NOT NULL DEFAULT 'not_run'` |
+| `result_notes` | TEXT | NULL |
+| `evidence_storage_key` | TEXT | NULL — object-storage key for evidence (photos/files); tenant-prefixed |
+| `executed_at` | TIMESTAMPTZ | NULL — when the test was actually run (may differ from `created_at`) |
+| `created_at` / `updated_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
+| `created_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **no** |
+
+**Indexes:** `idx_test_executions_case (test_case_id, executed_at DESC)`, `idx_test_executions_case_status (test_case_id, status)`.
+
+---
+
+## 9. HVAC, Protocol, Siemens, and Desigo Tables
+
+These tables store **engineering data and offline artefacts**. None of them implies a live connection to equipment.
+
+### 9.1 `hvac_profiles`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `system_id` | UUID → `systems(id)` | NULL, `ON DELETE SET NULL` |
+| `equipment_id` | UUID → `equipment(id)` | NULL, `ON DELETE SET NULL` |
+| `name` | TEXT | `NOT NULL` |
+| `profile_type` | TEXT | `NOT NULL` — e.g. `schedule`, `setpoint`, `operating_mode`, `other` |
+| `settings` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` — setpoints, schedules, modes (validated by the API) |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_hvac_org (organisation_id)`, `idx_hvac_project (project_id)`, `idx_hvac_system (system_id)`.
+
+### 9.2 `bacnet_mappings`
+
+Offline BACnet object/point mapping (import/export/validation only in the MVP — no live BACnet traffic).
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `io_point_id` | UUID → `io_points(id)` | NULL, `ON DELETE SET NULL` |
+| `device_instance` | INTEGER | NULL, `CHECK (device_instance IS NULL OR device_instance >= 0)` |
+| `object_type` | TEXT | NULL — e.g. `analog-input`, `binary-output` |
+| `object_instance` | INTEGER | NULL, `CHECK (object_instance IS NULL OR object_instance >= 0)` |
+| `object_name` | TEXT | NULL |
+| `source_file_storage_key` | TEXT | NULL — the imported file this mapping came from |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_bacnet_org (organisation_id)`, `idx_bacnet_project (project_id)`, `idx_bacnet_io_point (io_point_id)`, `UNIQUE (project_id, device_instance, object_type, object_instance)` where all are NOT NULL and `deleted_at IS NULL`.
+
+### 9.3 `modbus_mappings`
+
+Offline Modbus register mapping (import/export/validation only in the MVP — no live Modbus traffic).
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `io_point_id` | UUID → `io_points(id)` | NULL, `ON DELETE SET NULL` |
+| `device_address` | INTEGER | NULL, `CHECK (device_address IS NULL OR (device_address >= 0 AND device_address <= 247))` |
+| `register_type` | TEXT | NULL, `CHECK (register_type IS NULL OR register_type IN ('coil','discrete_input','holding_register','input_register'))` |
+| `register_address` | INTEGER | NULL, `CHECK (register_address IS NULL OR register_address >= 0)` |
+| `data_type` | TEXT | NULL — e.g. `uint16`, `int16`, `float32` |
+| `source_file_storage_key` | TEXT | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_modbus_org (organisation_id)`, `idx_modbus_project (project_id)`, `idx_modbus_io_point (io_point_id)`, `UNIQUE (project_id, device_address, register_type, register_address)` where all are NOT NULL and `deleted_at IS NULL`.
+
+### 9.4 `siemens_items` (Phase 5 workspace)
+
+Project data organised for Siemens work. **This table does not represent a native Siemens ABT Site integration.** No such integration has been verified.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `io_point_id` | UUID → `io_points(id)` | NULL, `ON DELETE SET NULL` |
+| `equipment_id` | UUID → `equipment(id)` | NULL, `ON DELETE SET NULL` |
+| `reference` | TEXT | `NOT NULL` |
+| `title` | TEXT | NULL |
+| `item_type` | TEXT | NULL — e.g. `datapoint`, `program`, `device`, `note` |
+| `source` | TEXT | NULL — where the item came from (manual, imported file) |
+| `payload` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_siemens_org (organisation_id)`, `idx_siemens_project (project_id)`, `idx_siemens_io_point (io_point_id)`.
+
+### 9.5 `desigo_items` (Phase 5 workspace)
+
+Project data organised for Desigo CC work. **This table does not represent a native Desigo CC integration.** No such integration has been verified.
+
+Same columns as `siemens_items` (§9.4), with `item_type` examples `datapoint`, `graphic`, `trend`, `alarm`, `note`. Indexes: `idx_desigo_org`, `idx_desigo_project`, `idx_desigo_io_point`. The two tables are deliberately separate (not one generic table) so Siemens and Desigo semantics can diverge without coupling.
+
+---
+
+## 10. Graphics, Alarms, and Trends Tables
+
+### 10.1 `graphics`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `system_id` | UUID → `systems(id)` | NULL, `ON DELETE SET NULL` |
+| `name` | TEXT | `NOT NULL` |
+| `graphic_type` | TEXT | `NOT NULL` — e.g. `floor_plan`, `system_schematic`, `dashboard`, `other` |
+| `definition` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` — the graphic definition (elements, positions, bindings to `io_points` by id) |
+| `status` | `document_status` | `NOT NULL DEFAULT 'draft'` |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_graphics_org (organisation_id)`, `idx_graphics_project (project_id)`, `idx_graphics_system (system_id)`.
+
+### 10.2 `alarms`
+
+Alarm **definitions** and their current state. Alarm *history* (state transitions) is recorded in `audit_records` and, where volume requires it, in a separate append-only history table added by a later migration — not assumed in v1.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `io_point_id` | UUID → `io_points(id)` | NULL, `ON DELETE SET NULL` |
+| `equipment_id` | UUID → `equipment(id)` | NULL, `ON DELETE SET NULL` |
+| `name` | TEXT | `NOT NULL` |
+| `severity` | `alarm_severity` | `NOT NULL DEFAULT 'medium'` |
+| `state` | `alarm_state` | `NOT NULL DEFAULT 'active'` |
+| `condition` | TEXT | NULL — human-readable trigger condition |
+| `threshold_value` | NUMERIC(19,4) | NULL |
+| `acknowledged_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `acknowledged_at` | TIMESTAMPTZ | NULL |
+| `resolved_at` | TIMESTAMPTZ | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_alarms_org (organisation_id)`, `idx_alarms_project (project_id)`, `idx_alarms_project_state (project_id, state)`, `idx_alarms_io_point (io_point_id)`.
+
+### 10.3 `trends`
+
+Trend **definitions** (what is trended, over what period). Raw series data is stored as defined in §10.4.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `io_point_id` | UUID → `io_points(id)` | NULL, `ON DELETE SET NULL` |
+| `name` | TEXT | `NOT NULL` |
+| `interval_seconds` | INTEGER | NULL, `CHECK (interval_seconds IS NULL OR interval_seconds > 0)` |
+| `unit` | TEXT | NULL |
+| `analysis_result` | JSONB | NULL — latest analysis summary (min/max/mean, anomalies) computed by the trends module |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_trends_org (organisation_id)`, `idx_trends_project (project_id)`, `idx_trends_io_point (io_point_id)`.
+
+### 10.4 `trend_series`
+
+Raw sampled values for a trend. Scoped transitively via `trends` (§1.3). **Volume note:** if series volume grows beyond what Postgres handles comfortably, this table's contents move to object storage (Parquet/CSV exports keyed by trend) by a later migration; the `trends` definition table and the API do not change. Do not design Phase 1 code to assume series rows are always in Postgres — access them through the trends service.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `trend_id` | UUID → `trends(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `sampled_at` | TIMESTAMPTZ | `NOT NULL` |
+| `value` | NUMERIC(19,4) | NULL (NULL = missing sample) |
+| `quality` | TEXT | NULL — e.g. `good`, `suspect`, `bad` |
+
+**Indexes:** `idx_trend_series_trend_time (trend_id, sampled_at DESC)` (primary query path). No `created_at`/`created_by` on this high-volume table; ingestion time is `sampled_at` plus the trend's own audit fields. No soft-delete.
+
+---
+
+## 11. QA/QC, Handover, and Reporting Tables
+
+### 11.1 `qa_qc_issues`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `reference` | TEXT | `NOT NULL` — e.g. `QC-001`. Unique per project. |
+| `title` | TEXT | `NOT NULL` |
+| `description` | TEXT | NULL |
+| `severity` | `issue_severity` | `NOT NULL DEFAULT 'minor'` |
+| `status` | `issue_status` | `NOT NULL DEFAULT 'open'` |
+| `category` | TEXT | NULL — e.g. `installation`, `wiring`, `labelling`, `documentation`, `other` |
+| `related_io_point_id` | UUID → `io_points(id)` | NULL, `ON DELETE SET NULL` |
+| `related_equipment_id` | UUID → `equipment(id)` | NULL, `ON DELETE SET NULL` |
+| `related_test_case_id` | UUID → `test_cases(id)` | NULL, `ON DELETE SET NULL` |
+| `assigned_to` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `due_at` | TIMESTAMPTZ | NULL |
+| `resolved_at` / `verified_at` | TIMESTAMPTZ | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Constraints:** `UNIQUE (project_id, reference)` where `deleted_at IS NULL`.
+**Indexes:** `idx_qa_org (organisation_id)`, `idx_qa_project (project_id)`, `idx_qa_project_status (project_id, status)`, `idx_qa_assigned (assigned_to)`.
+
+### 11.2 `handover_packages`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `name` | TEXT | `NOT NULL` |
+| `status` | `handover_status` | `NOT NULL DEFAULT 'draft'` |
+| `checklist` | JSONB | `NOT NULL DEFAULT '[]'::jsonb` — ordered checklist items `{item, done, done_by, done_at}` |
+| `signed_off_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `signed_off_at` | TIMESTAMPTZ | NULL |
+| `notes` | TEXT | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_handover_org (organisation_id)`, `idx_handover_project (project_id)`, `idx_handover_project_status (project_id, status)`.
+
+**Link table `handover_documents (handover_package_id, document_id)`** — composite PK, `ON DELETE CASCADE` both sides, `created_at` only.
+
+### 11.3 `reports`
+
+A report is a generated artefact (metadata in Postgres, file in object storage).
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | NULL (organisation-level reports have no project), `ON DELETE CASCADE` |
+| `name` | TEXT | `NOT NULL` |
+| `report_type` | TEXT | `NOT NULL` — e.g. `project_summary`, `io_list`, `test_summary`, `handover`, `custom` |
+| `status` | TEXT | `NOT NULL DEFAULT 'pending'`, `CHECK (status IN ('pending','running','completed','failed'))` |
+| `storage_key` | TEXT | NULL until generated |
+| `parameters` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` — the filters/options the report was generated with |
+| `generated_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
+| `generated_at` | TIMESTAMPTZ | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
+
+**Indexes:** `idx_reports_org (organisation_id)`, `idx_reports_project (project_id)`, `idx_reports_org_type (organisation_id, report_type)`.
+
+---
+
+## 12. AI Tables
+
+### 12.1 `ai_sessions`
+
+One row per AI task/session initiated by a user (document analysis, requirement review, explanation, generation). The session is the audit and cost anchor.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `project_id` | UUID → `projects(id)` | NULL, `ON DELETE CASCADE` |
+| `user_id` | UUID → `users(id)` | `NOT NULL`, `ON DELETE CASCADE` — the requesting user |
+| `task_type` | TEXT | `NOT NULL` — e.g. `generate_text`, `generate_structured_output`, `analyse_document`, `review_requirements`, `explain_issue` (mirrors `IAiProvider` methods) |
+| `provider` | TEXT | NULL until routed — e.g. `openai`, `anthropic`, `gemini`, `local` |
+| `model` | TEXT | NULL until routed |
+| `status` | `ai_session_status` | `NOT NULL DEFAULT 'running'` |
+| `input_summary` | TEXT | NULL — non-confidential summary of the input (never the full confidential content) |
+| `output_summary` | TEXT | NULL — non-confidential summary / the structured result id |
+| `document_id` | UUID → `documents(id)` | NULL, `ON DELETE SET NULL` — document analysed, if any |
+| `authorised_to_send_externally` | BOOLEAN | `NOT NULL DEFAULT FALSE` — the privacy-gate decision for this session (see `AI_PROVIDER_ARCHITECTURE.md` §7) |
+| `error_message` | TEXT | NULL — sanitised error (no credentials, no raw provider payloads) |
+| `started_at` / `completed_at` | TIMESTAMPTZ | NULL |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 (`created_by` = requesting user) |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **no** for the session row itself in v1 (usage/cost audit must survive); retention is by the retention policy, not by user delete |
+
+**Indexes:** `idx_ai_sessions_org (organisation_id)`, `idx_ai_sessions_project (project_id)`, `idx_ai_sessions_user (user_id)`, `idx_ai_sessions_org_created (organisation_id, created_at DESC)`.
+
+### 12.2 `ai_usage_records`
+
+One row per provider call within a session (a session may retry or fall back, producing multiple usage rows).
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `ai_session_id` | UUID → `ai_sessions(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `provider` | TEXT | `NOT NULL` |
+| `model` | TEXT | `NOT NULL` |
+| `prompt_tokens` | INTEGER | NULL, `CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0)` |
+| `completion_tokens` | INTEGER | NULL, `CHECK (completion_tokens IS NULL OR completion_tokens >= 0)` |
+| `total_tokens` | INTEGER | NULL, generated or computed in application code |
+| `cost_estimate` | NUMERIC(19,6) | NULL — estimated cost in the billing currency; currency in `currency` |
+| `currency` | CHAR(3) | NULL |
+| `latency_ms` | INTEGER | NULL |
+| `status` | TEXT | `NOT NULL`, `CHECK (status IN ('success','failed','fallback','cancelled'))` |
+| `created_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
+| `created_by` | UUID → `users(id)` | NULL |
+
+**Indexes:** `idx_ai_usage_org (organisation_id)`, `idx_ai_usage_session (ai_session_id)`, `idx_ai_usage_org_created (organisation_id, created_at DESC)` (cost reporting query path). No `updated_at`/`deleted_at` — usage rows are immutable.
+
+---
+
+## 13. Billing Tables
+
+### 13.1 `subscription_records`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `plan` | TEXT | `NOT NULL` — e.g. `starter`, `professional`, `enterprise` (plan catalogue is a Phase 6 decision) |
+| `status` | `subscription_status` | `NOT NULL DEFAULT 'trialing'` |
+| `seats` | INTEGER | NULL, `CHECK (seats IS NULL OR seats > 0)` |
+| `current_period_start` / `current_period_end` | TIMESTAMPTZ | NULL |
+| `trial_ends_at` | TIMESTAMPTZ | NULL |
+| `cancelled_at` | TIMESTAMPTZ | NULL |
+| `external_subscription_id` | TEXT | NULL — id in the payment provider (Phase 6); NULL before then |
+| `external_customer_id` | TEXT | NULL |
+| `metadata` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **no** (subscription history is retained; status changes mark cancellation/expiry) |
+
+**Constraints:** At most one record per organisation with `status IN ('trialing','active','past_due')` — enforced by a partial unique index `UNIQUE (organisation_id) WHERE status IN ('trialing','active','past_due')`.
+**Indexes:** `idx_subscriptions_org (organisation_id)`, `idx_subscriptions_status (status)`.
+
+> Payment processing itself is a Phase 6 concern. No card data, no payment tokens, and no payment-provider secrets are stored in this database. See `FINAL_ARCHITECTURE.md` §16 and `IMPLEMENTATION_ROADMAP.md` Phase 6.
+
+---
+
+## 14. Audit Table
+
+### 14.1 `audit_records`
+
+Append-only. **No update or delete API.** Rows are written by the application (and, for RLS-relevant events, by triggers where Phase 1 chooses to add them). Retention is governed by `organisations.data_retention_days` / deployment config.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | NULL — NULL for user-level events with no organisation context (e.g. failed login before org resolution); `ON DELETE SET NULL` so audit survives org deletion where the retention policy requires it |
+| `user_id` | UUID → `users(id)` | NULL (system actions), `ON DELETE SET NULL` |
+| `actor_type` | TEXT | `NOT NULL DEFAULT 'user'`, `CHECK (actor_type IN ('user','system','api_key','edge_connector'))` — `edge_connector` is reserved for the future (§13 of `FINAL_ARCHITECTURE.md`); do not emit it before the connector exists |
+| `action` | `audit_action` | `NOT NULL` |
+| `resource_type` | TEXT | `NOT NULL` — e.g. `document`, `project`, `membership`, `ai_session` |
+| `resource_id` | UUID | NULL |
+| `details` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` — structured, non-confidential details (never passwords, tokens, provider keys, or full document content) |
+| `ip_address` | INET | NULL |
+| `user_agent` | TEXT | NULL |
+| `created_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
+
+**Indexes:** `idx_audit_org_created (organisation_id, created_at DESC)`, `idx_audit_user (user_id, created_at DESC)`, `idx_audit_resource (resource_type, resource_id)`, `idx_audit_action (action, created_at DESC)`.
+**No** `updated_at`, `created_by`, or `deleted_at` — audit rows are immutable.
+
+**Events that must be audited** (minimum): login/logout (success and failure), membership creation/removal, role changes, entitlement changes, organisation creation, document upload/download/delete, AI session start/completion/failure and any external-provider send (with the authorisation flag), export/download of reports, project deletion, and subscription changes. Full list: `TENANT_SECURITY_DESIGN.md` §7.
+
+---
+
+## 15. Row-Level Security (RLS) Notes
+
+This section states **which tables get RLS and the policy shape**. The exact SQL lives in migrations and is specified in `TENANT_SECURITY_DESIGN.md` §4 — this document states the data-model consequences.
+
+| Table group | RLS | Policy shape (summary) |
+|---|---|---|
+| All tables with direct `organisation_id` (`projects`, `buildings`, `systems`, `equipment`, `controllers`, `io_points`, `documents`, `requirements`, `control_sequences`, `hlc_records`, `test_cases`, `hvac_profiles`, `bacnet_mappings`, `modbus_mappings`, `siemens_items`, `desigo_items`, `graphics`, `alarms`, `trends`, `qa_qc_issues`, `handover_packages`, `reports`, `ai_sessions`, `ai_usage_records`, `subscription_records`, `memberships`, `organisations`) | **Yes** | `USING (organisation_id = current_setting('app.current_organisation_id')::uuid)` for `SELECT`/`UPDATE`/`DELETE`; `WITH CHECK` of the same for `INSERT`/`UPDATE`. The application sets `app.current_organisation_id` per request/transaction from the authenticated context. Service/seed connections that legitimately span organisations must set the setting explicitly or use a bypass role — documented in the migration, never in application request code. |
+| `document_revisions`, `test_executions`, `trend_series` (transitive) | **Yes, via join** | Policy joins to the parent (`documents` / `test_cases` / `trends`) and checks the parent's `organisation_id` against the setting. |
+| Link tables (`hlc_io_points`, `test_case_requirements`, `test_case_io_points`, `handover_documents`) | **Yes, via join** | Policy joins to the owning parent and checks its `organisation_id`. |
+| `users` | **Partial** | A user can read their own row; members of an organisation can read the basic profile (`id`, `full_name`, `email`, `status`) of users who share that organisation (via `memberships`). No RLS bypass for password hashes — those columns are never selected by RLS-visible queries; the auth service reads them through a dedicated, restricted path. |
+| `audit_records` | **Yes** | Readable only within the row's `organisation_id` (NULL-org rows readable only by platform admins via the bypass role). Inserts allowed for the application role; updates/deletes denied for all application roles. |
+
+**Important:** RLS is defence-in-depth. The application **must still filter by `organisation_id` in every query** (see `TENANT_SECURITY_DESIGN.md`). RLS catches a missed filter; it is not a substitute for writing the filter.
+
+**Migration order note:** RLS policies are created in the same migration as the table (or in a dedicated follow-up migration in Phase 1), and are enabled (`ALTER TABLE … ENABLE ROW LEVEL SECURITY`) with `FORCE ROW LEVEL SECURITY` considered for the application role in Phase 1 — the exact choice is recorded in the migration and in `TENANT_SECURITY_DESIGN.md`.
+
+---
+
+## 16. Migration Strategy
+
+1. **Alembic only.** Every schema change is an Alembic migration under `apps/api/alembic/versions/`. No manual DDL on shared/staging/production databases. Local dev may use `alembic upgrade head` after pulling.
+2. **One change, one migration.** A migration does one logical thing (create a table, add a column + index, add an RLS policy). Its `revision`/`down_revision` chain is linear.
+3. **Reversible where feasible.** Every migration implements `downgrade()` unless the change is genuinely irreversible (e.g. dropping a column with data loss) — in which case the migration documents why and the data is backed up first.
+4. **Initial migration (Phase 1):** extensions (`pgcrypto`), enum types (§1.2), core tables (`organisations`, `users`, `memberships`), then project/document/IO tables, then the remaining modules in dependency order (§6 of `FINAL_ARCHITECTURE.md`). RLS policies are added in the same or an immediately following migration.
+5. **Expand-and-contract for breaking changes:** add the new column/table → deploy code that writes both / reads the new one → backfill → deploy code that reads only the new one → drop the old column in a later migration. Never drop a column in the same release that stops writing it.
+6. **CI check:** CI runs `alembic upgrade head` against a fresh Postgres 16, then `alembic downgrade -1` + `upgrade head` for the latest migration, then the test suite. A migration that fails any of these blocks the merge.
+7. **Data migrations** (backfills) are separate migrations or Celery jobs, clearly labelled, idempotent, and batched for large tables.
+8. **Versioning:** The schema version is the Alembic head revision. `API_SPECIFICATION.md` documents how the API reports its version; the two are not the same number and must not be conflated.
+9. **Enterprise:** The same migrations run against every Enterprise database. No per-customer schema divergence is permitted.
+
+---
+
+## 17. Seeding and Reference Data
+
+- **Seed script (dev only):** `scripts/seed.py` (or equivalent) creates one demo organisation, users for each role, one demo project with buildings/systems/equipment/controllers/IO points, and a handful of documents/requirements/test cases. Seed data is **labelled as demo** and never runs automatically in staging/production.
+- **No production seed** contains real customer data, real credentials, or real provider keys.
+- **Enum/reference data** (point types, document types) lives in code (Pydantic/Zod allowlists) in v1, not in lookup tables — see the per-table notes above.
+
+---
+
+## 18. Schema Change Checklist
+
+Before merging any schema change, confirm:
+
+- [ ] Alembic migration exists, is linear, and has a `downgrade()` or a documented reason not to.
+- [ ] New/changed table follows §1.1 (UUID PK, audit fields, `organisation_id` or a documented §1.3 exception, soft-delete decision stated).
+- [ ] FKs have an explicit `ON DELETE`; indexes exist for every FK and for the common list query.
+- [ ] Unique constraints are in the schema, not only in code.
+- [ ] RLS policy added/updated (or an explicit note that the table is intentionally without RLS, with a reason).
+- [ ] `DATABASE_SCHEMA.md` updated in the same change (this document is the schema's human-readable source of truth alongside the migrations).
+- [ ] `API_SPECIFICATION.md` updated if the change affects an endpoint's request/response shape.
+- [ ] Migration passes CI (`upgrade head`, `downgrade`/`upgrade`, tests).
+- [ ] No secrets, credentials, or real customer data in the migration or seed.
+
+---
+
+*End of DATABASE_SCHEMA.md — Phase 0, 2026-12-09.*
