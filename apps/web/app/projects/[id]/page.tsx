@@ -1080,6 +1080,55 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
             <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/reports`}>Open reports →</Link>
           </CardContent>
         </Card>
+        <Card>
+          <CardHeader><CardTitle>Siemens workspace</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Offline workspace for Siemens project data — imports and manual entry. No live ABT Site connection.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/siemens`}>Open Siemens →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Desigo CC workspace</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Offline workspace for Desigo CC project data — imports and manual entry. No live Desigo CC connection.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/desigo`}>Open Desigo →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Graphics</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Graphic definitions: elements with positions, bound to IO points. The viewer lists stored mappings; no live rendering.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/graphics`}>Open graphics →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Alarms</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Alarm definitions with acknowledge / resolve and state history.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/alarms`}>Open alarms →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Trends</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Trend definitions, series ingest and analysis (min / max / mean, gaps, anomaly flags).</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/trends`}>Open trends →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>QA / QC issues</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Quality issues with the open → verified → closed lifecycle, comments and AI explanation (advisory only).</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/qa-qc`}>Open QA / QC →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Handover</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Handover packages: checklists, linked documents, backend readiness and sign-off.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/handover`}>Open handover →</Link>
+          </CardContent>
+        </Card>
       </div>
 
       <div className="mt-6 grid gap-4 sm:grid-cols-4">

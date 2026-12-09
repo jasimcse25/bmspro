@@ -10,8 +10,11 @@ from app.api.v1 import (
     control_sequences,
     controllers,
     dashboard,
+    desigo,
     documents,
     equipment,
+    graphics,
+    handover,
     health,
     hlc,
     hvac,
@@ -19,10 +22,14 @@ from app.api.v1 import (
     organisations,
     projects,
     protocols,
+    qa_qc,
     reports,
     requirements,
+    siemens,
     systems,
     testing,
+    trends,
+    alarms,
     users,
 )
 from app.core.config import get_settings
@@ -30,7 +37,7 @@ from app.core.errors import install_error_handlers
 
 settings = get_settings()
 
-app = FastAPI(title=settings.app_name, version="0.5.0", description="BMS Engineering Pro AI API (Phase 4 — backend)")
+app = FastAPI(title=settings.app_name, version="0.6.0", description="BMS Engineering Pro AI API (Phase 5 — backend)")
 
 install_error_handlers(app)
 
@@ -63,6 +70,13 @@ app.include_router(testing.router, prefix="/api/v1")
 app.include_router(hvac.router, prefix="/api/v1")
 app.include_router(protocols.router, prefix="/api/v1")
 app.include_router(reports.router, prefix="/api/v1")
+app.include_router(siemens.router, prefix="/api/v1")
+app.include_router(desigo.router, prefix="/api/v1")
+app.include_router(graphics.router, prefix="/api/v1")
+app.include_router(alarms.router, prefix="/api/v1")
+app.include_router(trends.router, prefix="/api/v1")
+app.include_router(qa_qc.router, prefix="/api/v1")
+app.include_router(handover.router, prefix="/api/v1")
 
 
 @app.get("/")
@@ -72,4 +86,4 @@ def root():
 
 @app.get("/api/v1/version")
 def version():
-    return {"api_version": "v1", "app_version": "0.5.0", "schema_version": "0006"}
+    return {"api_version": "v1", "app_version": "0.6.0", "schema_version": "0007"}

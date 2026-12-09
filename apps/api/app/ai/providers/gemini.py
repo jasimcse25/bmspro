@@ -25,7 +25,7 @@ _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 class GeminiProvider(IAiProvider):
     provider_name = "gemini"
 
-    def __init__(self, api_key: str = "", model: str = "gemini-2.0-flash"):
+    def __init__(self, api_key: str = "", model: str = "gemini-3.5-flash-lite"):
         self.api_key = api_key
         self.model = model
 

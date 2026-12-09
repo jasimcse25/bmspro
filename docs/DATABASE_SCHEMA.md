@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 4 backend — migrations 0005 (HLC Hot Loop Check) and 0006 (testing/HVAC/protocols/reports) implemented (see §§7.3, 8, 9.1–9.3, 11.3, 15.4–15.5); the rest of this schema is unchanged from Phase 3 |
-| **Version** | 0.5.0 (Phase 4 backend) |
+| **Status** | Phase 5 backend — migration 0007 (Siemens/Desigo, graphics, alarms, trends, QA/QC incl. comments, handover) implemented (see §§9.4–9.5, 10, 11, 15.6); the rest of this schema is unchanged from Phase 4 |
+| **Version** | 0.6.0 (Phase 5 backend) |
 | **Database** | PostgreSQL 16 |
 | **ORM / Migrations** | SQLAlchemy 2.0, Alembic 1.13+ |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (product/stack), `TENANT_SECURITY_DESIGN.md` (RLS, RBAC), `API_SPECIFICATION.md` (how these tables are exposed) |
@@ -89,6 +89,8 @@ The following child tables do **not** carry `organisation_id` directly. They are
 | `document_revisions` | `documents.organisation_id` via `document_id` |
 | `test_executions` | `test_cases` → `projects.organisation_id` via `test_case_id` |
 | `trend_series` (raw series rows, if stored in Postgres) | `trends` → `projects.organisation_id` via `trend_id` |
+| `qa_qc_comments` (Phase 5) | `qa_qc_issues` → `projects.organisation_id` via `issue_id` |
+| `handover_documents` (Phase 5 link table) | `handover_packages` → `projects.organisation_id` via `handover_package_id` |
 
 All other tables in this document carry `organisation_id` directly. No other exceptions are permitted in Phase 1 without a recorded decision.
 
@@ -689,11 +691,15 @@ Project data organised for Siemens work. **This table does not represent a nativ
 
 **Indexes:** `idx_siemens_org (organisation_id)`, `idx_siemens_project (project_id)`, `idx_siemens_io_point (io_point_id)`.
 
+**Phase 5 implementation (migration 0007, 2026-12-09):** table created as specified. Offline / import-based only — CSV import maps items to IO points/equipment by tag within the same project + organisation (unknown tag → per-row error, never cross-org); JSON validate and CSV export share the same validation. No live Siemens integration exists (see API §22).
+
 ### 9.5 `desigo_items` (Phase 5 workspace)
 
 Project data organised for Desigo CC work. **This table does not represent a native Desigo CC integration.** No such integration has been verified.
 
 Same columns as `siemens_items` (§9.4), with `item_type` examples `datapoint`, `graphic`, `trend`, `alarm`, `note`. Indexes: `idx_desigo_org`, `idx_desigo_project`, `idx_desigo_io_point`. The two tables are deliberately separate (not one generic table) so Siemens and Desigo semantics can diverge without coupling.
+
+**Phase 5 implementation (migration 0007, 2026-12-09):** table created as specified; same offline/import-based rules as §9.4. No live Desigo CC integration exists (see API §22).
 
 ---
 
@@ -715,6 +721,8 @@ Same columns as `siemens_items` (§9.4), with `item_type` examples `datapoint`, 
 | `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
 
 **Indexes:** `idx_graphics_org (organisation_id)`, `idx_graphics_project (project_id)`, `idx_graphics_system (system_id)`.
+
+**Phase 5 implementation (migration 0007, 2026-12-09):** table created as specified. No rendering engine — the `definition` + bindings list IS the deliverable. The API validates on create/PATCH (API §23): every bound `io_point_id` must exist in the same project + organisation (else 400), no duplicate `element_id`, no duplicate `io_point_id` binding within one graphic (else 400).
 
 ### 10.2 `alarms`
 
@@ -740,6 +748,8 @@ Alarm **definitions** and their current state. Alarm *history* (state transition
 
 **Indexes:** `idx_alarms_org (organisation_id)`, `idx_alarms_project (project_id)`, `idx_alarms_project_state (project_id, state)`, `idx_alarms_io_point (io_point_id)`.
 
+**Phase 5 implementation (migration 0007, 2026-12-09):** table created as specified. Alarm history is derived from `audit_records` (no separate history table): create writes `details.event='raised'`, acknowledge writes `'acknowledged'`, resolve writes `'resolved'`, each with `from_state`/`to_state` (API §24).
+
 ### 10.3 `trends`
 
 Trend **definitions** (what is trended, over what period). Raw series data is stored as defined in §10.4.
@@ -759,6 +769,8 @@ Trend **definitions** (what is trended, over what period). Raw series data is st
 
 **Indexes:** `idx_trends_org (organisation_id)`, `idx_trends_project (project_id)`, `idx_trends_io_point (io_point_id)`.
 
+**Phase 5 implementation (migration 0007, 2026-12-09):** table created as specified.
+
 ### 10.4 `trend_series`
 
 Raw sampled values for a trend. Scoped transitively via `trends` (§1.3). **Volume note:** if series volume grows beyond what Postgres handles comfortably, this table's contents move to object storage (Parquet/CSV exports keyed by trend) by a later migration; the `trends` definition table and the API do not change. Do not design Phase 1 code to assume series rows are always in Postgres — access them through the trends service.
@@ -772,6 +784,8 @@ Raw sampled values for a trend. Scoped transitively via `trends` (§1.3). **Volu
 | `quality` | TEXT | NULL — e.g. `good`, `suspect`, `bad` |
 
 **Indexes:** `idx_trend_series_trend_time (trend_id, sampled_at DESC)` (primary query path). No `created_at`/`created_by` on this high-volume table; ingestion time is `sampled_at` plus the trend's own audit fields. No soft-delete.
+
+**Phase 5 implementation (migration 0007, 2026-12-09):** table created as specified, plus a `UNIQUE (trend_id, sampled_at)` index (Phase 5 addition — not in the Phase 0 table above) so ingest can upsert a duplicate sample (the later sample updates `value`/`quality`) instead of inserting a second row (API §25). All offline — no live polling.
 
 ---
 
@@ -802,6 +816,21 @@ Raw sampled values for a trend. Scoped transitively via `trends` (§1.3). **Volu
 **Constraints:** `UNIQUE (project_id, reference)` where `deleted_at IS NULL`.
 **Indexes:** `idx_qa_org (organisation_id)`, `idx_qa_project (project_id)`, `idx_qa_project_status (project_id, status)`, `idx_qa_assigned (assigned_to)`.
 
+**Phase 5 implementation (migration 0007, 2026-12-09):** table created as specified; the partial unique index is declared in the SQLAlchemy model as well as in the migration. Status lifecycle open → in_progress → resolved → verified → closed (plus `rejected` from open / in_progress) is enforced in code (API §26); entering `resolved` stamps `resolved_at`, entering `verified` stamps `verified_at`.
+
+**`qa_qc_comments` (Phase 5 addition — not in the Phase 0 schema):** one row per comment on a QA/QC issue — a real comments mechanism, not a PATCH-notes append.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `issue_id` | UUID → `qa_qc_issues(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `author_id` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` — the commenting user |
+| `text` | TEXT | `NOT NULL` — the comment body |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1 (`created_by` = author) |
+| `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **no** (comments are history) |
+
+Scoped transitively via the issue (§1.3). RLS policy joins to `qa_qc_issues` (§15.6). No PATCH/DELETE endpoint — comments are append-only in practice.
+
 ### 11.2 `handover_packages`
 
 | Column | Type | Constraints / Notes |
@@ -821,6 +850,8 @@ Raw sampled values for a trend. Scoped transitively via `trends` (§1.3). **Volu
 **Indexes:** `idx_handover_org (organisation_id)`, `idx_handover_project (project_id)`, `idx_handover_project_status (project_id, status)`.
 
 **Link table `handover_documents (handover_package_id, document_id)`** — composite PK, `ON DELETE CASCADE` both sides, `created_at` only.
+
+**Phase 5 implementation (migration 0007, 2026-12-09):** table + link table created as specified. Sign-off is an API action (`POST .../sign-off`, only from `ready`, once only); PATCH cannot set status `signed_off` directly (422). When a checklist item is marked `done=true` via PATCH without a stamp, the server stamps `done_by`/`done_at` (API §27).
 
 ### 11.3 `reports`
 
@@ -964,7 +995,7 @@ This section states **which tables get RLS and the policy shape**. The exact SQL
 | Table group | RLS | Policy shape (summary) |
 |---|---|---|
 | All tables with direct `organisation_id` (`projects`, `buildings`, `systems`, `equipment`, `controllers`, `io_points`, `documents`, `requirements`, `control_sequences`, `hlc_records`, `test_cases`, `hvac_profiles`, `bacnet_mappings`, `modbus_mappings`, `siemens_items`, `desigo_items`, `graphics`, `alarms`, `trends`, `qa_qc_issues`, `handover_packages`, `reports`, `ai_sessions`, `ai_usage_records`, `subscription_records`, `memberships`, `organisations`) | **Yes** | `USING (organisation_id = current_setting('app.current_organisation_id')::uuid)` for `SELECT`/`UPDATE`/`DELETE`; `WITH CHECK` of the same for `INSERT`/`UPDATE`. The application sets `app.current_organisation_id` per request/transaction from the authenticated context. Service/seed connections that legitimately span organisations must set the setting explicitly or use a bypass role — documented in the migration, never in application request code. |
-| `document_revisions`, `test_executions`, `trend_series` (transitive) | **Yes, via join** | Policy joins to the parent (`documents` / `test_cases` / `trends`) and checks the parent's `organisation_id` against the setting. |
+| `document_revisions`, `test_executions`, `trend_series`, `qa_qc_comments` (transitive) | **Yes, via join** | Policy joins to the parent (`documents` / `test_cases` / `trends` / `qa_qc_issues`) and checks the parent's `organisation_id` against the setting. |
 | Link tables (`hlc_io_points`, `test_case_requirements`, `test_case_io_points`, `handover_documents`) | **Yes, via join** | Policy joins to the owning parent and checks its `organisation_id`. |
 | `users` | **Partial** | A user can read their own row; members of an organisation can read the basic profile (`id`, `full_name`, `email`, `status`) of users who share that organisation (via `memberships`). No RLS bypass for password hashes — those columns are never selected by RLS-visible queries; the auth service reads them through a dedicated, restricted path. |
 | `audit_records` | **Yes** | Readable only within the row's `organisation_id` (NULL-org rows readable only by platform admins via the bypass role). Inserts allowed for the application role; updates/deletes denied for all application roles. |
@@ -1143,6 +1174,49 @@ RLS enabled in 0006 (Postgres only; the SQL is skipped on SQLite) on:
 `test_executions`, `test_case_requirements`, `test_case_io_points`
 (scoped transitively via a join to `test_cases`). `FORCE RLS` is
 deliberately NOT enabled, same reason as 0002–0005.
+
+### 15.6 Phase 5 implementation — migration 0007 (`0007_phase5_siemens_desigo_graphics_alarms_trends_qaqc_handover`, 2026-12-09)
+
+Migration 0007 is the Phase 5 migration. It is linear (`0006` →
+`0007`, reversible `downgrade()` implemented) and verified against
+SQLite **and** real PostgreSQL 16.16 (see `IMPLEMENTATION_STATUS.md` —
+scratch DB owned by the non-superuser `bmspro` user, 0001→0007 clean,
+head `0007`, 39 tables; RLS policies present on all 10 new tables).
+
+New tables (all UUID PKs, `created_at`/`updated_at`, `created_by`,
+`deleted_at` soft-delete unless noted):
+
+| Table | Purpose | Key columns |
+|---|---|---|
+| `siemens_items` | Offline Siemens workspace items | `organisation_id`, `project_id`, `io_point_id`, `equipment_id`, `reference`, `title`, `item_type`, `source`, `payload` JSON |
+| `desigo_items` | Offline Desigo CC workspace items | Same shape as `siemens_items` |
+| `graphics` | Graphic definitions | `organisation_id`, `project_id`, `system_id`, `name`, `graphic_type`, `definition` JSON, `status` |
+| `alarms` | Alarm definitions + state | `organisation_id`, `project_id`, `io_point_id`, `equipment_id`, `name`, `severity`, `state`, `condition`, `threshold_value`, `acknowledged_by`/`acknowledged_at`, `resolved_at` |
+| `trends` | Trend definitions | `organisation_id`, `project_id`, `io_point_id`, `name`, `interval_seconds`, `unit`, `analysis_result` JSON |
+| `trend_series` | Raw sampled values (no soft-delete) | `trend_id` FK, `sampled_at`, `value` NUMERIC(19,4), `quality`; `UNIQUE (trend_id, sampled_at)` for ingest upsert |
+| `qa_qc_issues` | QA/QC issues | `organisation_id`, `project_id`, `reference`, `title`, `severity`, `status`, `category`, `related_*` ids, `assigned_to`, `due_at`, `resolved_at`, `verified_at` |
+| `qa_qc_comments` | Comments on QA/QC issues (Phase 5 addition, §11.1) | `issue_id` FK CASCADE, `author_id`, `text`; no soft-delete |
+| `handover_packages` | Handover packages | `organisation_id`, `project_id`, `name`, `status`, `checklist` JSON, `signed_off_by`/`signed_off_at`, `notes` |
+| `handover_documents` | Link table package ↔ document | composite PK, `ON DELETE CASCADE` both sides; no `organisation_id` (scoped via parent) |
+
+Partial unique index (`deleted_at IS NULL`), created in the migration
+AND declared in the SQLAlchemy model: `qa_qc_issues
+(project_id, reference)`. No Boolean column exists in this migration,
+so the Phase 4 `server_default=sa.text("0")` bug class cannot recur
+here (verified by a repo-wide grep — the only remaining match is the
+0004 migration's own docstring describing the fixed bug).
+
+RLS enabled in 0007 (Postgres only; the SQL is skipped on SQLite) on
+all 10 tables (one tenant policy each, same shape as 0002–0006):
+`siemens_items`, `desigo_items`, `graphics`, `alarms`, `trends`,
+`qa_qc_issues`, `handover_packages` directly, and `trend_series`
+(via `trends`), `qa_qc_comments` (via `qa_qc_issues`),
+`handover_documents` (via `handover_packages`) transitively.
+`FORCE RLS` is deliberately NOT enabled, same reason as 0002–0006.
+RLS *execution* (enforcement as a non-owner role, T-11/T-12) is still
+not verified — the Postgres checks ran as the table owner, which
+bypasses RLS without `FORCE RLS`; application-level
+`organisation_id` filtering remains the enforced isolation.
 
 ---
 

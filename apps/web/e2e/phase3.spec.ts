@@ -23,9 +23,16 @@ import { join } from "node:path";
  *   cd apps/api && DATABASE_URL=sqlite:////tmp/bmspro-e2e-p3.db \
  *     .venv/bin/alembic upgrade head && \
  *     DATABASE_URL=sqlite:////tmp/bmspro-e2e-p3.db STORAGE_PATH=/tmp/bmspro-e2e-p3-storage \
- *     .venv/bin/uvicorn app.main:app --port 8000
+ *     GOOGLE_API_KEY= .venv/bin/uvicorn app.main:app --port 8000
  *   cd apps/web && npm run build
  *   E2E_LIVE_API=1 npx playwright test e2e/phase3.spec.ts
+ *
+ * Start the API with GOOGLE_API_KEY= (empty): this spec asserts the
+ * no-provider-configured state ("No AI providers are configured" and
+ * the AI draft refused 422 provider_not_configured). A real key in
+ * apps/api/.env makes the /ai page show Gemini configured, and the
+ * draft step would attempt a real provider call instead of refusing.
+ * (Coordinator note, Phase 5, 2026-12-09.)
  *
  * AI sessions poll, so this spec allows 120s per test.
  */

@@ -13,6 +13,15 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-do-not-use-in-production")
 # Phase 2: document uploads go to a throwaway temp dir, never ./storage.
 os.environ.setdefault("STORAGE_PATH", tempfile.mkdtemp(prefix="bmspro-test-storage-"))
+# Phase 5: provider keys must not leak from a developer's local .env
+# into the suite — the "no provider configured" tests assert
+# unconfigured behaviour, and a real key in apps/api/.env (e.g. a
+# valid GOOGLE_API_KEY) otherwise makes 11 of them fail. Force the
+# keys empty for the test session; tests that need a configured
+# provider set their own values via monkeypatch. This changes nothing
+# about the app — Settings still reads .env in normal runs.
+for _key in ("GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+    os.environ[_key] = ""
 
 import pytest
 from fastapi.testclient import TestClient

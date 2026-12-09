@@ -2704,3 +2704,981 @@ export async function deleteReport(
     organisationId,
   });
 }
+
+// ------------------------------------------------------------------ audit
+// (Removed in Phase 5: the alarms page used to read history via the
+// audit list, but the backend has a real alarm-history endpoint —
+// see listAlarmHistory below — so no audit client is needed.)
+
+// ------------------------------------------------- Phase 5: Siemens / Desigo
+// API_SPECIFICATION.md §22, DATABASE_SCHEMA.md §9.4–9.5 (Phase 5).
+// OFFLINE workspaces only: these endpoints organise project data for
+// Siemens/Desigo work. No native Siemens ABT Site or Desigo CC
+// integration is claimed or built, and no endpoint here contacts a
+// device. Import/export/validate follow the Phase 4 protocols pattern
+// (POST {collection}/import multipart, GET {collection}/export,
+// POST {collection}/validate JSON {rows}).
+//
+// Route shape (verified against app/api/v1/siemens.py): collections
+// are nested under the project, but ITEM routes are FLAT
+// (/siemens-items/{id}, /desigo-items/{id}) like the Phase 2
+// entities. Import returns {created, skipped, errors} — NOT the IO
+// import's {imported, updated, failed} shape.
+export type WorkspaceKind = "siemens" | "desigo";
+
+export const WorkspaceItemSchema = z.object({
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  equipment_id: z.string().nullable().optional(),
+  id: z.string(),
+  io_point_id: z.string().nullable().optional(),
+  item_type: z.string().nullable().optional(),
+  organisation_id: z.string().optional(),
+  payload: z.record(z.unknown()).optional(),
+  project_id: z.string(),
+  reference: z.string(),
+  source: z.string().nullable().optional(),
+  title: z.string().nullable().optional(),
+  updated_at: z.string().optional(),
+});
+export type WorkspaceItem = z.infer<typeof WorkspaceItemSchema>;
+
+export type WorkspaceItemInput = {
+  equipment_id?: string;
+  io_point_id?: string;
+  item_type?: string;
+  payload?: Record<string, unknown>;
+  reference: string;
+  source?: string;
+  title?: string;
+};
+
+/**
+ * The workspace import resolves IO points / equipment by TAG
+ * (io_point_tag / equipment_tag), not by id — the CSV columns are
+ * reference,title,item_type,io_point_tag,equipment_tag,source.
+ */
+export type WorkspaceImportRow = {
+  equipment_tag?: string;
+  io_point_tag?: string;
+  item_type?: string;
+  reference: string;
+  source?: string;
+  title?: string;
+};
+
+function workspaceCollectionPath(kind: WorkspaceKind, projectId: string): string {
+  const segment = kind === "siemens" ? "siemens-items" : "desigo-items";
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/${segment}`;
+}
+
+/** Item routes are flat (see the section header). */
+function workspaceItemPath(kind: WorkspaceKind, itemId: string): string {
+  const segment = kind === "siemens" ? "siemens-items" : "desigo-items";
+  return `/api/v1/${segment}/${encodeURIComponent(itemId)}`;
+}
+
+export async function listWorkspaceItems(
+  kind: WorkspaceKind,
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { equipment_id?: string; io_point_id?: string; item_type?: string; search?: string } = {},
+): Promise<Page<WorkspaceItem>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.item_type) params.set("item_type", filters.item_type);
+  if (filters.io_point_id) params.set("io_point_id", filters.io_point_id);
+  if (filters.equipment_id) params.set("equipment_id", filters.equipment_id);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(
+    `${workspaceCollectionPath(kind, projectId)}?${params.toString()}`,
+    pageSchema(WorkspaceItemSchema),
+    { organisationId },
+  );
+}
+
+export async function createWorkspaceItem(
+  kind: WorkspaceKind,
+  projectId: string,
+  input: WorkspaceItemInput,
+  organisationId?: string,
+): Promise<WorkspaceItem> {
+  return requestJson(workspaceCollectionPath(kind, projectId), WorkspaceItemSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getWorkspaceItem(
+  kind: WorkspaceKind,
+  itemId: string,
+  organisationId?: string,
+): Promise<WorkspaceItem> {
+  return requestJson(workspaceItemPath(kind, itemId), WorkspaceItemSchema, { organisationId });
+}
+
+export async function updateWorkspaceItem(
+  kind: WorkspaceKind,
+  itemId: string,
+  patch: Partial<WorkspaceItemInput>,
+  organisationId?: string,
+): Promise<WorkspaceItem> {
+  return requestJson(workspaceItemPath(kind, itemId), WorkspaceItemSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteWorkspaceItem(
+  kind: WorkspaceKind,
+  itemId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(workspaceItemPath(kind, itemId), z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+/**
+ * Workspace import summary (app/schemas/siemens.py ImportSummary):
+ * {created, skipped, errors: [{row, tag?, errors}]}. There is no
+ * `imported` / `updated` / `failed` count in the response (failed is
+ * errors.length; audit details carry it server-side).
+ */
+export const WorkspaceImportSummarySchema = z.object({
+  created: z.number(),
+  errors: z.array(RowIssueSchema),
+  skipped: z.number(),
+});
+export type WorkspaceImportSummary = z.infer<typeof WorkspaceImportSummarySchema>;
+
+/** CSV import (multipart `file`) — per-row errors, no whole-file failure (like IO import). */
+export async function importWorkspaceItems(
+  kind: WorkspaceKind,
+  projectId: string,
+  file: File,
+  organisationId?: string,
+): Promise<WorkspaceImportSummary> {
+  const form = new FormData();
+  form.append("file", file);
+  return requestForm(
+    `${workspaceCollectionPath(kind, projectId)}/import`,
+    form,
+    WorkspaceImportSummarySchema,
+    { organisationId },
+  );
+}
+
+/** CSV export — plain anchor href through the proxy (cookies carry auth). */
+export function getWorkspaceExportUrl(kind: WorkspaceKind, projectId: string): string {
+  return buildProxyUrl(`${workspaceCollectionPath(kind, projectId)}/export`);
+}
+
+/** JSON validation: post parsed CSV rows, get per-row issues back. */
+export async function validateWorkspaceItems(
+  kind: WorkspaceKind,
+  projectId: string,
+  rows: Record<string, unknown>[],
+  organisationId?: string,
+): Promise<ValidateResponse> {
+  return requestJson(`${workspaceCollectionPath(kind, projectId)}/validate`, ValidateResponseSchema, {
+    init: { method: "POST", ...jsonBody({ rows }) },
+    organisationId,
+  });
+}
+
+// -------------------------------------------------------- Phase 5: graphics
+// API_SPECIFICATION.md §23, DATABASE_SCHEMA.md §10.1 (Phase 5).
+// A graphic is a stored definition (elements with positions and IO
+// point bindings). The UI lists those mappings — it does NOT render a
+// live graphic, and says so on the page.
+export const GRAPHIC_TYPES = ["floor_plan", "system_schematic", "dashboard", "other"] as const;
+export const GRAPHIC_STATUSES = ["draft", "in_review", "approved", "superseded", "archived"] as const;
+
+export const GraphicElementSchema = z.object({
+  element_id: z.string(),
+  io_point_id: z.string().nullable().optional(),
+  label: z.string().nullable().optional(),
+  x: z.number().nullable().optional(),
+  y: z.number().nullable().optional(),
+});
+export type GraphicElement = z.infer<typeof GraphicElementSchema>;
+
+export const GraphicDefinitionSchema = z.object({
+  elements: z.array(GraphicElementSchema).optional(),
+});
+export type GraphicDefinition = z.infer<typeof GraphicDefinitionSchema>;
+
+export const GraphicSchema = z.object({
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  definition: z.record(z.unknown()),
+  graphic_type: z.string(),
+  id: z.string(),
+  name: z.string(),
+  organisation_id: z.string().optional(),
+  project_id: z.string(),
+  status: z.string(),
+  system_id: z.string().nullable().optional(),
+  updated_at: z.string().optional(),
+});
+export type Graphic = z.infer<typeof GraphicSchema>;
+
+export type GraphicInput = {
+  definition: Record<string, unknown>;
+  graphic_type: string;
+  name: string;
+  status?: string;
+  system_id?: string;
+};
+
+function graphicCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/graphics`;
+}
+
+/** Item routes are flat (/graphics/{id}), like the Phase 2 entities (app/api/v1/graphics.py). */
+function graphicItemPath(graphicId: string): string {
+  return `/api/v1/graphics/${encodeURIComponent(graphicId)}`;
+}
+
+export async function listGraphics(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { graphic_type?: string; search?: string; status?: string; system_id?: string } = {},
+): Promise<Page<Graphic>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.graphic_type) params.set("graphic_type", filters.graphic_type);
+  if (filters.system_id) params.set("system_id", filters.system_id);
+  if (filters.status) params.set("status", filters.status);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${graphicCollectionPath(projectId)}?${params.toString()}`, pageSchema(GraphicSchema), {
+    organisationId,
+  });
+}
+
+export async function createGraphic(
+  projectId: string,
+  input: GraphicInput,
+  organisationId?: string,
+): Promise<Graphic> {
+  return requestJson(graphicCollectionPath(projectId), GraphicSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getGraphic(graphicId: string, organisationId?: string): Promise<Graphic> {
+  return requestJson(graphicItemPath(graphicId), GraphicSchema, { organisationId });
+}
+
+export async function updateGraphic(
+  graphicId: string,
+  patch: Partial<GraphicInput>,
+  organisationId?: string,
+): Promise<Graphic> {
+  return requestJson(graphicItemPath(graphicId), GraphicSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteGraphic(graphicId: string, organisationId?: string): Promise<void> {
+  await requestJson(graphicItemPath(graphicId), z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+// ---------------------------------------------------------- Phase 5: alarms
+// API_SPECIFICATION.md §24, DATABASE_SCHEMA.md §10.2 (Phase 5).
+// Alarm definitions with a state machine: acknowledge only from
+// `active`, resolve from `active`/`acknowledged` (illegal → 409
+// conflict). History is GET .../alarms/{id}/history (audit events
+// raised/acknowledged/resolved with from/to states + actor).
+export const ALARM_SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
+export const ALARM_STATES = ["active", "acknowledged", "resolved", "suppressed"] as const;
+
+export const AlarmSchema = z.object({
+  acknowledged_at: z.string().nullable().optional(),
+  acknowledged_by: z.string().nullable().optional(),
+  condition: z.string().nullable().optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  equipment_id: z.string().nullable().optional(),
+  id: z.string(),
+  io_point_id: z.string().nullable().optional(),
+  name: z.string(),
+  organisation_id: z.string().optional(),
+  project_id: z.string(),
+  resolved_at: z.string().nullable().optional(),
+  severity: z.string(),
+  state: z.string(),
+  threshold_value: z.union([z.number(), z.string()]).nullable().optional(),
+  updated_at: z.string().optional(),
+});
+export type Alarm = z.infer<typeof AlarmSchema>;
+
+export type AlarmInput = {
+  condition?: string;
+  equipment_id?: string;
+  io_point_id?: string;
+  name: string;
+  severity?: string;
+  threshold_value?: number;
+};
+
+function alarmCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/alarms`;
+}
+
+export async function listAlarms(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: {
+    equipment_id?: string;
+    io_point_id?: string;
+    search?: string;
+    severity?: string;
+    state?: string;
+  } = {},
+): Promise<Page<Alarm>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.state) params.set("state", filters.state);
+  if (filters.severity) params.set("severity", filters.severity);
+  if (filters.io_point_id) params.set("io_point_id", filters.io_point_id);
+  if (filters.equipment_id) params.set("equipment_id", filters.equipment_id);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${alarmCollectionPath(projectId)}?${params.toString()}`, pageSchema(AlarmSchema), {
+    organisationId,
+  });
+}
+
+export async function createAlarm(
+  projectId: string,
+  input: AlarmInput,
+  organisationId?: string,
+): Promise<Alarm> {
+  return requestJson(alarmCollectionPath(projectId), AlarmSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getAlarm(
+  projectId: string,
+  alarmId: string,
+  organisationId?: string,
+): Promise<Alarm> {
+  return requestJson(`${alarmCollectionPath(projectId)}/${encodeURIComponent(alarmId)}`, AlarmSchema, {
+    organisationId,
+  });
+}
+
+export async function updateAlarm(
+  projectId: string,
+  alarmId: string,
+  // Definition fields only. `state` is NOT settable here — the backend
+  // rejects a `state` key (extra='forbid'); use acknowledge/resolve.
+  patch: Partial<AlarmInput>,
+  organisationId?: string,
+): Promise<Alarm> {
+  return requestJson(`${alarmCollectionPath(projectId)}/${encodeURIComponent(alarmId)}`, AlarmSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteAlarm(
+  projectId: string,
+  alarmId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(`${alarmCollectionPath(projectId)}/${encodeURIComponent(alarmId)}`, z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+/** Acknowledge: state → acknowledged. Only legal from `active` (else 409 conflict). */
+export async function acknowledgeAlarm(
+  projectId: string,
+  alarmId: string,
+  organisationId?: string,
+): Promise<Alarm> {
+  return requestJson(
+    `${alarmCollectionPath(projectId)}/${encodeURIComponent(alarmId)}/acknowledge`,
+    AlarmSchema,
+    { init: { method: "POST", ...jsonBody({}) }, organisationId },
+  );
+}
+
+/** Resolve: state → resolved. Only legal from `active`/`acknowledged` (else 409). */
+export async function resolveAlarm(
+  projectId: string,
+  alarmId: string,
+  organisationId?: string,
+): Promise<Alarm> {
+  return requestJson(
+    `${alarmCollectionPath(projectId)}/${encodeURIComponent(alarmId)}/resolve`,
+    AlarmSchema,
+    { init: { method: "POST", ...jsonBody({}) }, organisationId },
+  );
+}
+
+/**
+ * Alarm state history (app/api/v1/alarms.py): the audit trail for the
+ * alarm, filtered to raised/acknowledged/resolved events, as a page
+ * envelope. Entries carry the from/to states, the actor and the time.
+ */
+export const AlarmHistoryEntrySchema = z.object({
+  actor_id: z.string().nullable().optional(),
+  created_at: z.string(),
+  event: z.string(),
+  from_state: z.string().nullable().optional(),
+  to_state: z.string().nullable().optional(),
+});
+export type AlarmHistoryEntry = z.infer<typeof AlarmHistoryEntrySchema>;
+
+export async function listAlarmHistory(
+  projectId: string,
+  alarmId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<AlarmHistoryEntry>> {
+  return requestJson(
+    `${alarmCollectionPath(projectId)}/${encodeURIComponent(alarmId)}/history${listParams(page, pageSize)}`,
+    pageSchema(AlarmHistoryEntrySchema),
+    { organisationId },
+  );
+}
+
+// ---------------------------------------------------------- Phase 5: trends
+// API_SPECIFICATION.md §25, DATABASE_SCHEMA.md §10.3–10.4 (Phase 5).
+// Trend definitions + sampled series (cursor pagination) + ingest
+// (bulk JSON or CSV multipart) + analysis (min/max/mean, gaps,
+// anomaly flags) stored on the trend as `analysis_result`.
+export const TrendSampleSchema = z.object({
+  quality: z.string().nullable().optional(),
+  sampled_at: z.string(),
+  value: z.number().nullable(),
+});
+export type TrendSample = z.infer<typeof TrendSampleSchema>;
+
+/** Analysis summary as stored in `trends.analysis_result` (lenient: fields are optional). */
+export const TrendAnalysisResultSchema = z
+  .object({
+    anomalies: z.array(z.unknown()).optional(),
+    bad_quality_count: z.number().nullable().optional(),
+    count: z.number().nullable().optional(),
+    gaps: z.array(z.unknown()).optional(),
+    max: z.number().nullable().optional(),
+    mean: z.number().nullable().optional(),
+    min: z.number().nullable().optional(),
+    stddev: z.number().nullable().optional(),
+  })
+  .passthrough();
+export type TrendAnalysisResult = z.infer<typeof TrendAnalysisResultSchema>;
+
+export const TrendSchema = z.object({
+  analysis_result: TrendAnalysisResultSchema.nullable().optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  id: z.string(),
+  interval_seconds: z.number().nullable().optional(),
+  io_point_id: z.string().nullable().optional(),
+  name: z.string(),
+  organisation_id: z.string().optional(),
+  project_id: z.string(),
+  unit: z.string().nullable().optional(),
+  updated_at: z.string().optional(),
+});
+export type Trend = z.infer<typeof TrendSchema>;
+
+export type TrendInput = {
+  interval_seconds?: number;
+  io_point_id?: string;
+  name: string;
+  unit?: string;
+};
+
+/** Series ingest result (lenient — the spec fixes 201/202, not the body shape). */
+export const TrendIngestResultSchema = z
+  .object({
+    count: z.number().nullable().optional(),
+    created: z.number().nullable().optional(),
+    errors: z.array(z.unknown()).optional(),
+    failed: z.number().nullable().optional(),
+    ingested: z.number().nullable().optional(),
+    skipped: z.number().nullable().optional(),
+  })
+  .passthrough();
+export type TrendIngestResult = z.infer<typeof TrendIngestResultSchema>;
+
+/** Analyse response: the analysis itself (app/schemas/graphics.py TrendAnalysis), not wrapped. */
+export const TrendAnalyseResponseSchema = TrendAnalysisResultSchema;
+export type TrendAnalyseResponse = z.infer<typeof TrendAnalyseResponseSchema>;
+
+function trendCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/trends`;
+}
+
+function trendItemPath(projectId: string, trendId: string): string {
+  return `${trendCollectionPath(projectId)}/${encodeURIComponent(trendId)}`;
+}
+
+export async function listTrends(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { io_point_id?: string; search?: string } = {},
+): Promise<Page<Trend>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.io_point_id) params.set("io_point_id", filters.io_point_id);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${trendCollectionPath(projectId)}?${params.toString()}`, pageSchema(TrendSchema), {
+    organisationId,
+  });
+}
+
+export async function createTrend(
+  projectId: string,
+  input: TrendInput,
+  organisationId?: string,
+): Promise<Trend> {
+  return requestJson(trendCollectionPath(projectId), TrendSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getTrend(
+  projectId: string,
+  trendId: string,
+  organisationId?: string,
+): Promise<Trend> {
+  return requestJson(trendItemPath(projectId, trendId), TrendSchema, { organisationId });
+}
+
+export async function updateTrend(
+  projectId: string,
+  trendId: string,
+  patch: Partial<TrendInput>,
+  organisationId?: string,
+): Promise<Trend> {
+  return requestJson(trendItemPath(projectId, trendId), TrendSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteTrend(
+  projectId: string,
+  trendId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(trendItemPath(projectId, trendId), z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+/** Series list — cursor pagination (`?cursor=&limit=&from=&to=`). */
+export async function listTrendSeries(
+  projectId: string,
+  trendId: string,
+  organisationId?: string,
+  options: { cursor?: string; from?: string; limit?: number; to?: string } = {},
+): Promise<CursorPage<TrendSample>> {
+  const params = new URLSearchParams();
+  if (options.cursor) params.set("cursor", options.cursor);
+  if (options.from) params.set("from", options.from);
+  if (options.to) params.set("to", options.to);
+  if (options.limit) params.set("limit", String(options.limit));
+  const qs = params.toString();
+  return requestJson(
+    `${trendItemPath(projectId, trendId)}/series${qs ? `?${qs}` : ""}`,
+    cursorPageSchema(TrendSampleSchema),
+    { organisationId },
+  );
+}
+
+/** Ingest samples as bulk JSON `{samples: [...]}`. */
+export async function ingestTrendSamplesJson(
+  projectId: string,
+  trendId: string,
+  samples: { quality?: string; sampled_at: string; value: number | null }[],
+  organisationId?: string,
+): Promise<TrendIngestResult> {
+  return requestJson(`${trendItemPath(projectId, trendId)}/series`, TrendIngestResultSchema, {
+    init: { method: "POST", ...jsonBody({ samples }) },
+    organisationId,
+  });
+}
+
+/** Ingest samples as a CSV file upload (multipart `file`). */
+export async function ingestTrendSamplesCsv(
+  projectId: string,
+  trendId: string,
+  file: File,
+  organisationId?: string,
+): Promise<TrendIngestResult> {
+  const form = new FormData();
+  form.append("file", file);
+  return requestForm(
+    `${trendItemPath(projectId, trendId)}/series`,
+    form,
+    TrendIngestResultSchema,
+    { organisationId },
+  );
+}
+
+/** Run analysis (min/max/mean, gaps, anomaly flags); updates `analysis_result`. */
+export async function analyseTrend(
+  projectId: string,
+  trendId: string,
+  organisationId?: string,
+): Promise<TrendAnalyseResponse> {
+  return requestJson(`${trendItemPath(projectId, trendId)}/analyse`, TrendAnalyseResponseSchema, {
+    init: { method: "POST", ...jsonBody({}) },
+    organisationId,
+  });
+}
+
+// ----------------------------------------------------------- Phase 5: QA/QC
+// API_SPECIFICATION.md §26, DATABASE_SCHEMA.md §11.1 (Phase 5).
+// Issues with the lifecycle open → in_progress → resolved → verified
+// → closed (plus rejected from open/in_progress, and reopen moves
+// resolved → in_progress, verified → resolved — see
+// app/models/qa_qc.py QA_QC_TRANSITIONS). Comments are
+// POST/GET .../qa-qc-issues/{id}/comments with a `text` body.
+// "Explain with AI" calls POST /ai/explain-issue with the real
+// issue_id (see explainIssue above); with no provider configured it
+// returns 422 provider_not_configured, and without AI consent it
+// returns 422 ai_authorisation_required — both surfaced honestly.
+export const QA_SEVERITIES = ["critical", "major", "minor", "observation"] as const;
+export const QA_STATUSES = ["open", "in_progress", "resolved", "verified", "closed", "rejected"] as const;
+
+export const QaIssueSchema = z.object({
+  assigned_to: z.string().nullable().optional(),
+  category: z.string().nullable().optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  due_at: z.string().nullable().optional(),
+  id: z.string(),
+  organisation_id: z.string().optional(),
+  project_id: z.string(),
+  reference: z.string(),
+  related_equipment_id: z.string().nullable().optional(),
+  related_io_point_id: z.string().nullable().optional(),
+  related_test_case_id: z.string().nullable().optional(),
+  resolved_at: z.string().nullable().optional(),
+  severity: z.string(),
+  status: z.string(),
+  title: z.string(),
+  updated_at: z.string().optional(),
+  verified_at: z.string().nullable().optional(),
+});
+export type QaIssue = z.infer<typeof QaIssueSchema>;
+
+export type QaIssueInput = {
+  assigned_to?: string;
+  category?: string;
+  description?: string;
+  due_at?: string;
+  reference: string;
+  related_equipment_id?: string;
+  related_io_point_id?: string;
+  related_test_case_id?: string;
+  severity?: string;
+  title: string;
+};
+
+export const QaCommentSchema = z.object({
+  author_id: z.string().nullable().optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  id: z.string(),
+  issue_id: z.string().optional(),
+  text: z.string(),
+  updated_at: z.string().optional(),
+});
+export type QaComment = z.infer<typeof QaCommentSchema>;
+
+function qaIssueCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/qa-qc-issues`;
+}
+
+function qaIssueItemPath(projectId: string, issueId: string): string {
+  return `${qaIssueCollectionPath(projectId)}/${encodeURIComponent(issueId)}`;
+}
+
+export async function listQaIssues(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: {
+    assigned_to?: string;
+    category?: string;
+    search?: string;
+    severity?: string;
+    status?: string;
+  } = {},
+): Promise<Page<QaIssue>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.status) params.set("status", filters.status);
+  if (filters.severity) params.set("severity", filters.severity);
+  if (filters.category) params.set("category", filters.category);
+  if (filters.assigned_to) params.set("assigned_to", filters.assigned_to);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${qaIssueCollectionPath(projectId)}?${params.toString()}`, pageSchema(QaIssueSchema), {
+    organisationId,
+  });
+}
+
+export async function createQaIssue(
+  projectId: string,
+  input: QaIssueInput,
+  organisationId?: string,
+): Promise<QaIssue> {
+  return requestJson(qaIssueCollectionPath(projectId), QaIssueSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getQaIssue(
+  projectId: string,
+  issueId: string,
+  organisationId?: string,
+): Promise<QaIssue> {
+  return requestJson(qaIssueItemPath(projectId, issueId), QaIssueSchema, { organisationId });
+}
+
+export async function updateQaIssue(
+  projectId: string,
+  issueId: string,
+  patch: Partial<QaIssueInput> & { status?: string },
+  organisationId?: string,
+): Promise<QaIssue> {
+  return requestJson(qaIssueItemPath(projectId, issueId), QaIssueSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteQaIssue(
+  projectId: string,
+  issueId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(qaIssueItemPath(projectId, issueId), z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+export async function listQaComments(
+  projectId: string,
+  issueId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<QaComment>> {
+  return requestJson(
+    `${qaIssueItemPath(projectId, issueId)}/comments${listParams(page, pageSize)}`,
+    pageSchema(QaCommentSchema),
+    { organisationId },
+  );
+}
+
+export async function createQaComment(
+  projectId: string,
+  issueId: string,
+  text: string,
+  organisationId?: string,
+): Promise<QaComment> {
+  return requestJson(`${qaIssueItemPath(projectId, issueId)}/comments`, QaCommentSchema, {
+    init: { method: "POST", ...jsonBody({ text }) },
+    organisationId,
+  });
+}
+
+// -------------------------------------------------------- Phase 5: handover
+// API_SPECIFICATION.md §27, DATABASE_SCHEMA.md §11.2 (Phase 5).
+// Packages with a checklist ({item, done, done_by, done_at}) and
+// linked documents. Readiness is computed by the backend on every
+// package GET and returned inline as `readiness: {ready, missing}`.
+// Sign-off (owner/admin) requires status `ready` (else 422) and is
+// once-only (second → 409). The manifest is a real backend download:
+// GET .../manifest (JSON) and GET .../manifest.csv.
+export const HANDOVER_STATUSES = ["draft", "in_review", "ready", "signed_off", "rejected"] as const;
+
+export const HandoverChecklistItemSchema = z.object({
+  done: z.boolean(),
+  done_at: z.string().nullable().optional(),
+  done_by: z.string().nullable().optional(),
+  item: z.string(),
+});
+export type HandoverChecklistItem = z.infer<typeof HandoverChecklistItemSchema>;
+
+export const HandoverPackageSchema = z.object({
+  checklist: z.array(HandoverChecklistItemSchema).optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  document_ids: z.array(z.string()).optional(),
+  id: z.string(),
+  name: z.string(),
+  notes: z.string().nullable().optional(),
+  organisation_id: z.string().optional(),
+  project_id: z.string(),
+  /**
+   * Backend-computed readiness, included on every package GET/list
+   * (app/api/v1/handover.py _to_read): ready is true only when
+   * `missing` is empty (no linked documents / unverified QA issues /
+   * test cases without a passed execution / HLC outcome not pass).
+   */
+  readiness: z
+    .object({ missing: z.array(z.string()).optional(), ready: z.boolean() })
+    .nullable()
+    .optional(),
+  signed_off_at: z.string().nullable().optional(),
+  signed_off_by: z.string().nullable().optional(),
+  status: z.string(),
+  updated_at: z.string().optional(),
+});
+export type HandoverPackage = z.infer<typeof HandoverPackageSchema>;
+
+export type HandoverPackageInput = {
+  checklist?: HandoverChecklistItem[];
+  document_ids?: string[];
+  name: string;
+  notes?: string;
+};
+
+export const HandoverReadinessSchema = z.object({
+  missing: z.array(z.string()).optional(),
+  ready: z.boolean(),
+});
+export type HandoverReadiness = z.infer<typeof HandoverReadinessSchema>;
+
+function handoverCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/handover-packages`;
+}
+
+function handoverItemPath(projectId: string, packageId: string): string {
+  return `${handoverCollectionPath(projectId)}/${encodeURIComponent(packageId)}`;
+}
+
+export async function listHandoverPackages(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { search?: string; status?: string } = {},
+): Promise<Page<HandoverPackage>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.status) params.set("status", filters.status);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(
+    `${handoverCollectionPath(projectId)}?${params.toString()}`,
+    pageSchema(HandoverPackageSchema),
+    { organisationId },
+  );
+}
+
+export async function createHandoverPackage(
+  projectId: string,
+  input: HandoverPackageInput,
+  organisationId?: string,
+): Promise<HandoverPackage> {
+  return requestJson(handoverCollectionPath(projectId), HandoverPackageSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getHandoverPackage(
+  projectId: string,
+  packageId: string,
+  organisationId?: string,
+): Promise<HandoverPackage> {
+  return requestJson(handoverItemPath(projectId, packageId), HandoverPackageSchema, {
+    organisationId,
+  });
+}
+
+export async function updateHandoverPackage(
+  projectId: string,
+  packageId: string,
+  // `status` moves the package through draft/in_review/ready/rejected;
+  // 'signed_off' is rejected here by the backend — use sign-off.
+  patch: Partial<HandoverPackageInput> & { status?: string },
+  organisationId?: string,
+): Promise<HandoverPackage> {
+  return requestJson(handoverItemPath(projectId, packageId), HandoverPackageSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteHandoverPackage(
+  projectId: string,
+  packageId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(handoverItemPath(projectId, packageId), z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+/** Manifest (JSON) — plain anchor href through the proxy (cookies carry auth). */
+export function getHandoverManifestUrl(projectId: string, packageId: string): string {
+  return buildProxyUrl(`${handoverItemPath(projectId, packageId)}/manifest`);
+}
+
+/** Manifest (CSV) — plain anchor href through the proxy (cookies carry auth). */
+export function getHandoverManifestCsvUrl(projectId: string, packageId: string): string {
+  return buildProxyUrl(`${handoverItemPath(projectId, packageId)}/manifest.csv`);
+}
+
+/** Sign off: status → signed_off. Only from status `ready` (else 422); a second sign-off → 409. */
+export async function signOffHandoverPackage(
+  projectId: string,
+  packageId: string,
+  note: string | undefined,
+  organisationId?: string,
+): Promise<HandoverPackage> {
+  return requestJson(`${handoverItemPath(projectId, packageId)}/sign-off`, HandoverPackageSchema, {
+    init: { method: "POST", ...jsonBody(note ? { note } : {}) },
+    organisationId,
+  });
+}

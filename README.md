@@ -17,7 +17,23 @@ versioning + AI drafting, HLC, migration 0004 — 117 backend tests green,
 verified live against the same SQLite backend with a local stub endpoint;
 no live provider call has been made, no provider keys exist; the Phase 3
 frontend is a sibling workstream and Phase 3 as a whole is NOT marked
-complete — the coordinator finishes it).**
+complete — the coordinator finishes it). Phase 4 is complete (FAT/SFAT/SAT
+test cases + executions + sign-off, HVAC templates, BACnet/Modbus offline
+tools, reports, migration 0006 — 143 backend tests green, verified on SQLite
+and real PostgreSQL 16.16). **Phase 5 backend is done** (Siemens/Desigo
+offline workspaces with CSV import/export/validate, graphics with IO-point
+binding validation, alarms with acknowledge/resolve + audit-derived history,
+trends with JSON/CSV ingest + cursor pagination + analysis, QA/QC with
+status lifecycle + comments, handover with readiness + sign-off + manifest,
+`explain-issue` resolving real QA/QC issues, migration 0007 — 156 backend
+tests green, verified live against the same SQLite backend and on real
+PostgreSQL 16.16; no live Siemens/Desigo integration is claimed or built;
+no live Gemini provider call has been verified — see
+[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md). The Phase 5 frontend
+is done too (Siemens/Desigo offline workspaces, graphics, alarms,
+trends, QA/QC, handover — 7 new project pages, Vitest 102/102, live
+Playwright phase5 flow green against the same SQLite backend) and Phase 5
+as a whole is NOT marked complete — the coordinator finishes it).**
 
 ## What it is
 
@@ -151,7 +167,8 @@ npm run dev                   # http://localhost:3000
   no key is set, so Gemini is reported `not_configured` until a
   `GOOGLE_API_KEY` is provided. `AI_DEFAULT_MODEL` is empty — an unset
   model falls back to the Gemini adapter's built-in default
-  `gemini-2.0-flash`; no model version is hardcoded in config. No approved
+  `gemini-3.5-flash-lite` (Phase 5, 2026-12-09: changed from
+  `gemini-2.0-flash`, verified 404 "no longer available"); no model version is hardcoded in config. No approved
   AI fallback list is configured yet.
 - **Token storage:** access + refresh tokens are stored in httpOnly cookies
   (`bmspro_access` / `bmspro_refresh`) set by the Next.js API proxy

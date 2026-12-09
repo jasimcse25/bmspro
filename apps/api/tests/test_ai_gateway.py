@@ -348,11 +348,13 @@ async def test_cancellation_marks_session_and_usage_cancelled(db, user_a, org):
 def test_default_provider_is_gemini():
     """Md, 2026-12-09: the default AI provider is Gemini (config
     default only — no key). An unset model falls back to the Gemini
-    adapter's built-in default model, gemini-2.0-flash."""
+    adapter's built-in default model, gemini-3.5-flash-lite (Phase 5:
+    changed from gemini-2.0-flash, which returns 404 "no longer
+    available" for this new AI Studio project)."""
     settings = Settings()
     assert settings.ai_default_provider == "gemini"
     assert settings.ai_default_model == ""
-    assert GeminiProvider().model == "gemini-2.0-flash"
+    assert GeminiProvider().model == "gemini-3.5-flash-lite"
 
 
 def test_health_reports_gemini_default_and_not_configured_without_key():
@@ -362,7 +364,7 @@ def test_health_reports_gemini_default_and_not_configured_without_key():
     assert health["default_provider"] == "gemini"
     assert health["status"] == "no_providers_configured"
     assert health["providers"]["gemini"]["status"] == "not_configured"
-    assert health["providers"]["gemini"]["model"] == "gemini-2.0-flash"
+    assert health["providers"]["gemini"]["model"] == "gemini-3.5-flash-lite"
 
 
 def test_route_defaults_to_gemini_and_refuses_without_key():

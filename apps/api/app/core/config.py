@@ -60,9 +60,14 @@ class Settings(BaseSettings):
     # reports Gemini `not_configured` and refuses AI work.
     # Model + fallback list still open: AI_DEFAULT_MODEL is empty, so
     # an unset model falls back to the Gemini adapter's built-in
-    # default model (`gemini-2.0-flash`, see
+    # default model (`gemini-3.5-flash-lite`, see
     # app/ai/providers/gemini.py); do NOT hardcode a model version
-    # here. Fallback list stays empty (no approved fallback yet).
+    # here. Phase 5 (2026-12-09): the built-in default changed from
+    # `gemini-2.0-flash` — verified 404 "no longer available" for this
+    # new AI Studio project, as is `gemini-2.5-flash` ("no longer
+    # available to new users"); Google's recommendation for new users
+    # is `gemini-3.5-flash-lite`, verified live (generateContent 200).
+    # Fallback list stays empty (no approved fallback yet).
     # Per-task overrides win over the default; an explicit per-request
     # provider/model preference wins over both (routing may still
     # override it for task requirements / allowlist / health).

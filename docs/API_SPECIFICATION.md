@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 4 backend — HLC revised to Hot Loop Check (§18), testing/HVAC/protocols/reports implemented (§§19–21, 30), Gemini default provider (§28); the rest of this spec is unchanged from Phase 3 |
-| **Version** | 0.5.0 (Phase 4 backend) |
+| **Status** | Phase 5 backend — Siemens/Desigo workspaces, graphics, alarms, trends, QA/QC, handover implemented (§§22–27), `explain-issue` resolves real QA/QC issues (§28); the rest of this spec is unchanged from Phase 4 |
+| **Version** | 0.6.0 (Phase 5 backend) |
 | **API version** | `/api/v1/` |
 | **Backend** | FastAPI 0.115+, Pydantic 2.9+ (see `FINAL_ARCHITECTURE.md` §3) |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (stack, modules), `DATABASE_SCHEMA.md` (entities), `TENANT_SECURITY_DESIGN.md` (auth, RBAC, RLS), `AI_PROVIDER_ARCHITECTURE.md` (AI endpoints) |
@@ -668,9 +668,19 @@ Base: `/api/v1/projects/{project_id}/siemens-items`. CRUD: `GET` (list; filters 
 
 **Schema:** `{id, organisation_id, project_id, io_point_id, equipment_id, reference, title, item_type, source, payload, created_at, updated_at, created_by}`.
 
+**Phase 5 implementation (2026-12-09):** CRUD is implemented exactly per the table above, plus (like the Phase 4 protocol tools) CSV import / CSV export / JSON validate. `item_type` values: `datapoint`, `program`, `device`, `note` (anything else → 400). Import/export/validate:
+
+| Endpoint | Method | Auth / Roles | Description |
+|---|---|---|---|
+| `…/siemens-items/import` | POST | JWT; `owner`, `admin`, `engineer` | Import items from a CSV file (multipart `file`). Returns `{created, skipped, errors[]}` (per-row errors, no whole-file failure). |
+| `…/siemens-items/export` | GET | JWT; any member | Export items as CSV. Audited. |
+| `…/siemens-items/validate` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Validate a JSON list of rows. Body: `{rows: [...]}`. Returns `{total_rows, rows_with_issues, issues: [{row, tag?, errors: [...]}]}`. |
+
+**CSV columns:** `reference, title, item_type, io_point_tag, io_point_id, equipment_tag, equipment_id, source`. An item is linked to an IO point / equipment by **tag within the same project + organisation** (the tag wins when both tag and id are given); an unknown tag is a per-row error, never a cross-organisation lookup. `reference` is required. `row` in import/validate issues is the 1-based line number in the CSV file (header is row 1); for JSON `/validate` it is the 1-based index in the submitted list. `source` defaults to `"imported file"` on import and `"manual"` on single create.
+
 ### 22.2 Desigo CC items
 
-Base: `/api/v1/projects/{project_id}/desigo-items`. Identical shape to §22.1.
+Base: `/api/v1/projects/{project_id}/desigo-items`. Identical shape to §22.1, including import/export/validate. `item_type` values: `datapoint`, `graphic`, `trend`, `alarm`, `note`.
 
 ---
 
@@ -687,6 +697,8 @@ Base: `/api/v1/projects/{project_id}/graphics`.
 | `…/graphics/{graphic_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
 
 **Schema:** `{id, organisation_id, project_id, system_id, name, graphic_type, definition, status, created_at, updated_at, created_by}`.
+
+**Phase 5 implementation (2026-12-09):** CRUD is implemented exactly per the table above. Item routes are flat (`/graphics/{graphic_id}`), collection routes nested under the project. `definition` is `{elements: [{element_id, label, x, y, io_point_id?}]}`. Validation on create/PATCH (400): every bound `io_point_id` must exist in the same project + organisation; no duplicate `element_id`; no duplicate `io_point_id` binding within one graphic. **There is no rendering engine — the definition + bindings list IS the deliverable** (a frontend renders it).
 
 ---
 
@@ -705,6 +717,8 @@ Base: `/api/v1/projects/{project_id}/alarms`.
 | `…/alarms/{alarm_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
 
 **Schema:** `{id, organisation_id, project_id, io_point_id, equipment_id, name, severity, state, condition, threshold_value, acknowledged_by, acknowledged_at, resolved_at, created_at, updated_at, created_by}`.
+
+**Phase 5 implementation (2026-12-09):** implemented exactly per the table above, with the state rules: `acknowledge` only from `active` (else 409) — sets `acknowledged_by`/`acknowledged_at`; `resolve` only from `active`/`acknowledged` (else 409) — sets `resolved_at`. PATCH updates definition fields only; `state` is not settable via PATCH (a `state` key is rejected by `extra='forbid'` → 400), so the state machine cannot be bypassed. History: `GET …/alarms/{alarm_id}/history` returns the alarm's state transitions derived from `audit_records` (`raised` on create, `acknowledged`, `resolved` — each with `from_state`/`to_state`, actor and timestamp), newest first, envelope-paginated. All state changes are audit-logged.
 
 ---
 
@@ -725,6 +739,8 @@ Base: `/api/v1/projects/{project_id}/trends`.
 
 **Trend schema:** `{id, organisation_id, project_id, io_point_id, name, interval_seconds, unit, analysis_result, created_at, updated_at, created_by}`.
 
+**Phase 5 implementation (2026-12-09):** definitions CRUD + series + analysis are implemented. Ingest (`POST .../series`) accepts bulk JSON `{samples: [{sampled_at, value, quality?}]}` (default) OR a multipart CSV upload (columns `sampled_at,value,quality`); per-row errors are reported without failing the file, and the response is `{created, updated, skipped, errors[]}`. **Duplicate `(trend_id, sampled_at)` is an UPSERT**: the later sample updates the stored `value`/`quality` (enforced by the unique index in migration 0007). Series listing is cursor pagination as §3 states (`cursor` is an opaque encoding of the last returned `sampled_at`; rows oldest first; `from`/`to` ISO 8601 filters; `limit` 1–100, default 50). `POST .../analyse` runs in-process (not async — the `202 if async` in the Phase 0 row is superseded) and returns the analysis, storing it in `trends.analysis_result`: `{count, min, max, mean, stddev, bad_quality_count, gaps[], anomalies[]}`. Gap rule: an interval between consecutive samples longer than 2× `interval_seconds` (or, when no interval is configured, 2× the median observed interval), capped at the first 50 gaps (`{from, to, gap_seconds}`). Anomaly rule: a non-NULL sample whose value lies outside mean ± 3× standard deviation (`{sampled_at, value, reason}`); rows with `quality='bad'` are counted in `bad_quality_count` and are not treated as anomalies by themselves. All offline — no live polling, no polling code.
+
 ---
 
 ## 26. QA/QC
@@ -738,8 +754,24 @@ Base: `/api/v1/projects/{project_id}/qa-qc-issues`.
 | `…/qa-qc-issues/{issue_id}` | GET | JWT; any member | Get. |
 | `…/qa-qc-issues/{issue_id}` | PATCH | JWT; `owner`, `admin`, `engineer`, `qa` | Update (status transitions, assignment, resolution notes). `qa` may update any field on an issue. |
 | `…/qa-qc-issues/{issue_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
+| `…/qa-qc-issues/{issue_id}/comments` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Add a comment. Body: `{text}`. Records author + timestamp in `qa_qc_comments`, audit-logged. `201`. |
+| `…/qa-qc-issues/{issue_id}/comments` | GET | JWT; any member | List comments (envelope, oldest first). |
 
 **Schema:** `{id, organisation_id, project_id, reference, title, description, severity, status, category, related_io_point_id, related_equipment_id, related_test_case_id, assigned_to, due_at, resolved_at, verified_at, created_at, updated_at, created_by}`.
+
+**Comment schema:** `{id, issue_id, author_id, text, created_at, updated_at, created_by}`.
+
+**Phase 5 implementation (2026-12-09):** CRUD + comments are implemented. Status lifecycle (enforced in code; illegal transition → 422):
+
+| From | May go to |
+|---|---|
+| `open` | `in_progress`, `rejected` |
+| `in_progress` | `resolved`, `rejected` |
+| `resolved` | `verified`, `in_progress` |
+| `verified` | `closed`, `resolved` |
+| `closed`, `rejected` | — (terminal) |
+
+Entering `resolved` stamps `resolved_at`; entering `verified` stamps `verified_at`. `reference` is unique per project (409 on clash). `related_*` ids must belong to the same project + organisation (else 400); `assigned_to` must be a member of the organisation (else 400). Severity uses `issue_severity` (`critical`, `major`, `minor`, `observation`).
 
 ---
 
@@ -755,8 +787,12 @@ Base: `/api/v1/projects/{project_id}/handover-packages`.
 | `…/handover-packages/{package_id}` | PATCH | JWT; `owner`, `admin`, `engineer` | Update (name, checklist, linked documents). |
 | `…/handover-packages/{package_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
 | `…/handover-packages/{package_id}/sign-off` | POST | JWT; `owner`, `admin` | Sign off: `status=signed_off`, sets `signed_off_by`/`signed_off_at`. Body: `{note?}`. |
+| `…/handover-packages/{package_id}/manifest` | GET | JWT; any member | JSON manifest `{package, documents[], checklist, qa_qc_summary, test_summary, hlc_summary, readiness}`. |
+| `…/handover-packages/{package_id}/manifest.csv` | GET | JWT; any member | The same manifest as CSV (audited download). |
 
-**Schema:** `{id, organisation_id, project_id, name, status, checklist, document_ids, signed_off_by, signed_off_at, notes, created_at, updated_at, created_by}`.
+**Schema:** `{id, organisation_id, project_id, name, status, checklist, document_ids, signed_off_by, signed_off_at, notes, readiness, created_at, updated_at, created_by}`.
+
+**Phase 5 implementation (2026-12-09):** CRUD + sign-off + manifest are implemented. Sign-off only from `ready` (else 422), once only (a second sign-off → 409), audit-logged. PATCH cannot set status `signed_off` directly (422 — use the sign-off endpoint). PATCH replaces the checklist and the linked documents; when a checklist item is marked `done=true` via PATCH and carries no stamp, the server stamps `done_by` (current user) and `done_at` (now). Linked documents must exist in the organisation and belong to this project (or be organisation-level, `project_id` null); a deleted document cannot be linked (400). **Readiness rule** (computed on every package GET, in `readiness: {ready, missing}`): `ready` is true only when `missing` is empty. `missing` lists: `"no linked documents"` when the package links no documents; `"linked document <id> is deleted"` for any soft-deleted linked document; `"QA/QC issue <reference> is not verified/closed (status is '<status>')"` for any QA/QC issue in the project whose status is not `verified` or `closed`; `"test case <reference> has no passed execution"` for any test case in the project with no `passed` execution; `"HLC <reference> outcome is '<outcome>' (not 'pass')"` for any HLC record in the project whose outcome is not `pass`.
 
 ---
 
@@ -775,9 +811,9 @@ Base: `/api/v1/ai`. Full behaviour: `AI_PROVIDER_ARCHITECTURE.md`. All AI endpoi
 | `/api/v1/ai/sessions/{session_id}/usage` | GET | JWT; `owner`, `admin` | Usage/cost records for the session. **Phase 3 deviation:** returns the standard pagination envelope (`{items, total_items, page, page_size, total_pages}`), not the bare array in the Phase 0 example. |
 | `/api/v1/ai/analyse-document` | POST | JWT; `owner`, `admin`, `engineer` | Convenience endpoint for `analyse_document`: `{document_id, project_id?, task?, authorised_to_send_externally?}` → `202` with the completed session. `task`, if given, must be `analyse_document`. Two modes: (a) a provider is configured — provider extraction, requirements stored with `ai_extracted: true`; (b) no provider configured — deterministic local text parsing, clearly labelled `extraction_mode: "local"` / `"local extraction, no AI provider"`, requirements stored with `ai_extracted: false` and `ai_generated: false`. A document with no extractable text (e.g. a binary PDF — no PDF/DOCX text parser in Phase 3) → 422 `no_extractable_text`. (Phase 3 — implemented.) |
 | `/api/v1/ai/review-requirements` | POST | JWT; `owner`, `admin`, `engineer` | Convenience endpoint for `review_engineering_requirements`: `{project_id, requirement_ids?[]}` → `202` with the completed session. Findings are advisory only and never change requirement status. Requires a configured provider (no local review in Phase 3) → 422 `provider_not_configured` otherwise. (Phase 3 — implemented.) |
-| `/api/v1/ai/explain-issue` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Convenience endpoint for `explain_engineering_issue`: `{project_id, issue_id? \| description}` → `202` with the completed session. **Phase 3: `issue_id` is a reference only — QA/QC issues are a Phase 5 entity, so there is no issue record to link to yet; `description` is required.** Requires a configured provider → 422 `provider_not_configured` otherwise. (Phase 3 — implemented.) |
+| `/api/v1/ai/explain-issue` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Convenience endpoint for `explain_engineering_issue`: `{project_id, issue_id? \| description}` → `202` with the completed session. **Phase 5: `issue_id` is now resolved to the real QA/QC issue** — the endpoint fetches the issue's `reference`/`title`/`description`/`severity`/`status` (same project + organisation; unknown or cross-org id → 404 before any provider call) and uses them as the session input; `description` is optional extra context when `issue_id` is given and required when it is not. Requires a configured provider → 422 `provider_not_configured` otherwise. The AI result stays advisory, labelled `unverified`. (Phase 3 — implemented; Phase 5 — issue resolution.) |
 
-**Phase 3 implementation notes (2026-12-09):** the gateway, all four adapters (OpenAI, Anthropic, Gemini, local OpenAI-compatible), the sessions API and the three convenience endpoints are implemented and verified locally (SQLite only; no live provider call — no keys exist in this VM). **Phase 4 (2026-12-09): the default provider is Gemini, decided by Md** (`AI_DEFAULT_PROVIDER=gemini` in `.env.example`, `ai_default_provider="gemini"` in `app/core/config.py`); `AI_DEFAULT_MODEL` stays empty so an unset model falls back to the Gemini adapter's built-in default model `gemini-2.0-flash` (see `app/ai/providers/gemini.py`) — no model version is hardcoded in config. The fallback list stays empty (no approved fallback yet). `GET /api/v1/ai/health` reports the default provider (`default_provider`) alongside each provider's `configured`/`not_configured` status; with no key it reports Gemini `not_configured` and refuses AI work honestly. Per-org monthly AI call quota: default **1000 calls/month/org** (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), exceeded → 403 `entitlement_required`. The org AI consent flag (`organisations.ai_consent_external_providers`) is settable via `PATCH /organisations/{org_id}/ai-consent` (owner/admin). See `AI_PROVIDER_ARCHITECTURE.md` §17 for the routing table, fallback list, timeouts/retry and health-check numbers.
+**Phase 5 (2026-12-09):** `POST /ai/explain-issue` now resolves a real `issue_id` to the QA/QC issue (§28 table) instead of treating it as a reference-only string (Phase 3 deviation 8 — closed). The endpoint's role set is also corrected to the §28 table (`owner`/`admin`/`engineer`/`qa` — Phase 3 code allowed only owner/admin/engineer). No live provider call was verified in Phase 5 through the app; see `IMPLEMENTATION_STATUS.md` for the Gemini key status. **Phase 5 (2026-12-09) — default model change:** the Gemini adapter's built-in default model is now `gemini-3.5-flash-lite` (was `gemini-2.0-flash`, verified 404 "no longer available"; `gemini-2.5-flash` 404 for new AI Studio users; `generateContent` on `gemini-3.5-flash-lite` verified live HTTP 200 by the parent via direct curl, not through the app — the app's adapter cannot reach Google from this VM; Phase 6 explicit-proxy item). `AI_DEFAULT_MODEL` stays empty; Md can change the model with one config line. **Phase 4 (2026-12-09): the default provider is Gemini, decided by Md** (`AI_DEFAULT_PROVIDER=gemini` in `.env.example`, `ai_default_provider="gemini"` in `app/core/config.py`); `AI_DEFAULT_MODEL` stays empty so an unset model falls back to the Gemini adapter's built-in default model `gemini-2.0-flash` (see `app/ai/providers/gemini.py`) — no model version is hardcoded in config. The fallback list stays empty (no approved fallback yet). `GET /api/v1/ai/health` reports the default provider (`default_provider`) alongside each provider's `configured`/`not_configured` status; with no key it reports Gemini `not_configured` and refuses AI work honestly. Per-org monthly AI call quota: default **1000 calls/month/org** (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), exceeded → 403 `entitlement_required`. The org AI consent flag (`organisations.ai_consent_external_providers`) is settable via `PATCH /organisations/{org_id}/ai-consent` (owner/admin). See `AI_PROVIDER_ARCHITECTURE.md` §17 for the routing table, fallback list, timeouts/retry and health-check numbers.
 
 ### 28.1 Privacy / authorisation gate
 

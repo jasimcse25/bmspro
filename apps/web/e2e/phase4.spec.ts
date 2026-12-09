@@ -21,9 +21,14 @@ import { join } from "node:path";
  *   cd apps/api && DATABASE_URL=sqlite:////tmp/bmspro-e2e-p4.db \
  *     .venv/bin/alembic upgrade head && \
  *     DATABASE_URL=sqlite:////tmp/bmspro-e2e-p4.db STORAGE_PATH=/tmp/bmspro-e2e-p4-storage \
- *     .venv/bin/uvicorn app.main:app --port 8000
+ *     GOOGLE_API_KEY= .venv/bin/uvicorn app.main:app --port 8000
  *   cd apps/web && npm run build
  *   E2E_LIVE_API=1 npx playwright test e2e/phase4.spec.ts
+ *
+ * Start the API with GOOGLE_API_KEY= (empty): this spec asserts the
+ * /ai page shows the default provider "not configured". A real key in
+ * apps/api/.env makes the page honestly show Gemini configured, and
+ * the assertion fails. (Coordinator note, Phase 5, 2026-12-09.)
  *
  * Report generation is async (Celery in production); the spec asserts
  * the request lands as pending/processing/completed, not the download.

@@ -42,6 +42,7 @@ from app.core.pagination import Page, paginate
 from app.core.security import TenantContext, require_roles, resolve_tenant
 from app.models.ai import AiSession, AiUsageRecord
 from app.models.document import Document
+from app.models.qa_qc import QaQcIssue
 from app.models.requirement import Requirement
 from app.schemas.ai import (
     AiSessionCreate,
@@ -382,14 +383,39 @@ async def review_requirements(
 @router.post("/explain-issue", status_code=202)
 async def explain_issue(
     payload: ExplainIssueRequest,
-    ctx: TenantContext = _WRITE,
+    # Phase 5: qa may call explain-issue (API §28); Phase 3 used the
+    # owner/admin/engineer-only _WRITE dep.
+    ctx: TenantContext = Depends(require_roles("owner", "admin", "engineer", "qa")),
     db: Session = Depends(get_db),
     service: AiOrchestrationService = Depends(get_ai_service),
 ):
     scoped_project(db, ctx.organisation_id, payload.project_id)
-    description = payload.description
+    # Phase 5 (roadmap §7): a real issue_id is RESOLVED to the QA/QC
+    # issue — its title/description/severity/status become the
+    # session input. A cross-org / unknown issue id is a 404 before
+    # any provider call. The AI result stays advisory / unverified.
     if payload.issue_id:
-        description = f"Issue {payload.issue_id}: {description}"
+        issue = (
+            db.query(QaQcIssue)
+            .filter_by(id=payload.issue_id, organisation_id=ctx.organisation_id,
+                       project_id=payload.project_id)
+            .filter(QaQcIssue.deleted_at.is_(None))
+            .first()
+        )
+        if issue is None:
+            raise ApiError(404, "not_found", "QA/QC issue not found in this project")
+        description = (
+            f"QA/QC issue {issue.reference} [{issue.severity}, status {issue.status}]: "
+            f"{issue.title}"
+            + (f" — {issue.description}" if issue.description else "")
+        )
+        if payload.description:
+            description += f"\nAdditional context: {payload.description}"
+    else:
+        if not payload.description:
+            raise ApiError(400, "validation_error",
+                           "description is required when issue_id is not given")
+        description = payload.description
     session = new_session(
         db, organisation_id=ctx.organisation_id, user_id=ctx.user.id,
         task_type="explain_issue", project_id=payload.project_id,

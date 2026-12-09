@@ -7,12 +7,15 @@ from app.models.controller import Controller
 from app.models.document import Document, DocumentRevision
 from app.models.equipment import Equipment
 from app.models.hlc import HlcIoPoint, HlcRecord
+from app.models.graphics import Alarm, Graphic, Trend, TrendSeries
 from app.models.hvac import HvacProfile
 from app.models.io_point import IoPoint
 from app.models.organisation import Organisation
 from app.models.project import Project
 from app.models.protocols import BacnetMapping, ModbusMapping
+from app.models.qa_qc import HandoverDocument, HandoverPackage, QaQcComment, QaQcIssue
 from app.models.report import Report
+from app.models.siemens import DesigoItem, SiemensItem
 from app.models.requirement import Requirement
 from app.models.system import System
 from app.models.testing import (
@@ -45,6 +48,16 @@ __all__ = [
     "HlcRecord",
     "HlcIoPoint",
     "HvacProfile",
+    "SiemensItem",
+    "DesigoItem",
+    "Graphic",
+    "Alarm",
+    "Trend",
+    "TrendSeries",
+    "QaQcIssue",
+    "QaQcComment",
+    "HandoverPackage",
+    "HandoverDocument",
     "BacnetMapping",
     "ModbusMapping",
     "Report",

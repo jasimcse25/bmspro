@@ -53,9 +53,14 @@ function statusBadge(status: string) {
 /**
  * AI Gateway (Phase 3): provider health from the real gateway API,
  * session creation + list + detail, per-session and per-organisation
- * usage. No provider is configured in this environment, so the page
- * says so honestly and never fakes a live AI response. Local extraction
- * is labelled "local extraction, no AI provider", never as AI output.
+ * usage. Provider configuration state is whatever the API reports —
+ * the page never assumes a provider is (or is not) configured and
+ * never fakes a live AI response. "Configured" means a key is present
+ * server-side; it does NOT mean generation works — generation can
+ * still fail (e.g. the provider returns 402 when billing credits are
+ * depleted), and that failure is shown from the session, not hidden.
+ * Local extraction is labelled "local extraction, no AI provider",
+ * never as AI output.
  */
 export default function AiPage() {
   const auth = useRequireAuth();

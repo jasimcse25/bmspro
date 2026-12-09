@@ -99,6 +99,10 @@ class ReviewRequirementsRequest(BaseModel):
 class ExplainIssueRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project_id: str
-    issue_id: str | None = None  # reference only in Phase 3 (QA/QC issues are Phase 5)
-    description: str = Field(min_length=1, max_length=20_000)
+    # Phase 5: a real QA/QC issue id — the endpoint resolves the
+    # issue and uses its title/description/severity/status as the
+    # session input (API §28). When issue_id is given, description
+    # is optional extra context; without issue_id it is required.
+    issue_id: str | None = None
+    description: str | None = Field(default=None, max_length=20_000)
     authorised_to_send_externally: bool = False
