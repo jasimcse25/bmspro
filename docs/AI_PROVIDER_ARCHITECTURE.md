@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 3 — Implemented (backend, 2026-12-09; frontend is a sibling workstream — see `IMPLEMENTATION_STATUS.md`) |
-| **Version** | 0.2.0 (Phase 3) |
+| **Status** | Phase 4 — Implemented (backend, 2026-12-09; frontend is a sibling workstream — see `IMPLEMENTATION_STATUS.md`) |
+| **Version** | 0.3.0 (Phase 4) |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (product/stack), `DATABASE_SCHEMA.md` (`ai_sessions`, `ai_usage_records`), `API_SPECIFICATION.md` (§28 AI endpoints), `TENANT_SECURITY_DESIGN.md` (privacy, audit, isolation) |
 
 > **Two rules govern everything in this document:**
@@ -269,6 +269,8 @@ Routing is **task-based** and **config-driven**. The rules below are the Phase 0
 4. **Health:** an unhealthy provider (failing `check_health` or recent failures) is deprioritised (see §12).
 5. **Cost:** among equally suitable providers, the cheaper configured option is preferred. Cost is a tie-breaker, never a reason to send confidential content to an unauthorised provider.
 
+**Default provider (Phase 4, decided by Md 2026-12-09): Gemini.** When no per-task override and no per-request preference applies, routing uses `AI_DEFAULT_PROVIDER` (default `gemini`); when no model is configured (`AI_DEFAULT_MODEL` empty), the routed provider's adapter default applies — for Gemini that is `gemini-2.0-flash` (built into `app/ai/providers/gemini.py`, not hardcoded in config). With no `GOOGLE_API_KEY` the default route refuses honestly with `NotConfiguredError` ("AI provider 'gemini' is not configured") and no provider call is made.
+
 ### 5.3 Model selection
 
 - Models are named in deployment config (e.g. `AI_DEFAULT_MODEL`, `AI_STRUCTURED_MODEL`, per-task overrides). Model names are **not** hard-coded in call sites.
@@ -441,7 +443,7 @@ Implemented 2026-12-09 (backend only; see `IMPLEMENTATION_STATUS.md` "Phase 3 �
 
 - `IAiProvider` implemented exactly as §2 (all six async methods) in `apps/api/app/ai/base.py`, with two recorded deviations: IDs are canonical UUID **strings** (the codebase stores all ids as `String(36)`), and `AiRequest` required fields come first (the doc's sketch lists optional fields before required ones, which is invalid Python for a dataclass).
 - Orchestration service `AiOrchestrationService` (`apps/api/app/ai/gateway.py`) with the gate, routing, quota, retry, usage and health logic; adapters in `apps/api/app/ai/providers/` (OpenAI, Anthropic, Gemini, local — real HTTP via httpx; no new dependencies).
-- Routing table and fallback list are deployment config (all unset by default — the default provider/model is still an open question from Md; see the handover note in `IMPLEMENTATION_STATUS.md`). Per-task env overrides: `AI_ANALYSE_*`, `AI_STRUCTURED_*`, `AI_REVIEW_*`, `AI_EXPLAIN_*`; default `AI_DEFAULT_PROVIDER`/`AI_DEFAULT_MODEL`; approved fallback list `AI_FALLBACK_PROVIDERS` (empty by default = no fallback approved).
+- Routing table and fallback list are deployment config. **Phase 4 (2026-12-09): the default provider question is CLOSED — Gemini, decided by Md** (`ai_default_provider="gemini"` in `app/core/config.py`, `AI_DEFAULT_PROVIDER=gemini` in `.env.example`). No key is configured by default, so with no `GOOGLE_API_KEY` the gateway honestly reports Gemini `not_configured` and refuses AI work. `AI_DEFAULT_MODEL` stays empty: an unset model falls back to the Gemini adapter's built-in default model `gemini-2.0-flash` (`app/ai/providers/gemini.py`) — no model version is hardcoded in config. Model + fallback list still open; approved fallback list `AI_FALLBACK_PROVIDERS` is empty by default = no fallback approved. Per-task env overrides: `AI_ANALYSE_*`, `AI_STRUCTURED_*`, `AI_REVIEW_*`, `AI_EXPLAIN_*`; default `AI_DEFAULT_PROVIDER`/`AI_DEFAULT_MODEL`.
 - Disclaimer wording (fixed): "AI-generated engineering assistance. Verify before use. Do not deploy to live equipment."
 - Timeouts: 60s interactive / 180s document analysis / 10s health (`AI_GATEWAY_TIMEOUT_SECONDS` / `AI_DOCUMENT_TIMEOUT_SECONDS` / `AI_HEALTH_TIMEOUT_SECONDS`). Retry: transient errors only, max 3 attempts (`AI_MAX_ATTEMPTS`), exponential backoff base 1.0s + jitter (`AI_RETRY_BASE_SECONDS`). Health-check interval 300s (`AI_HEALTH_CHECK_INTERVAL_SECONDS`); a provider is healthy only after 2 consecutive successes (`AI_HEALTH_CONSECUTIVE_SUCCESSES_REQUIRED`).
 - Gate ordering nuance: the gate runs **after routing** (it depends on the routed provider being external) but still **before any provider call** — quota → route → gate → call. Phase 3 treats ALL AI tasks as confidential by default (the §7.2.3 non-confidential determination is not implemented — fail-closed).
@@ -453,6 +455,11 @@ Implemented 2026-12-09 (backend only; see `IMPLEMENTATION_STATUS.md` "Phase 3 �
 - Quota: 1000 AI calls/month/org by default (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), 403 `entitlement_required` when exceeded.
 - Session record additions vs `DATABASE_SCHEMA.md` §12.1: `result_json`, `fallback_used`, `prompt_template_version` (see that section's Phase 3 note).
 
+### 17.1 Phase 4 update (2026-12-09)
+
+- **Default provider = Gemini** (Md, 2026-12-09) — see the routing bullet above. `GET /api/v1/ai/health` now also returns `default_provider` alongside the per-provider `configured`/`not_configured` status, so the frontend can show the configured default honestly. With no key, health reports Gemini `not_configured` and `POST /ai/sessions` fails with 422 `provider_not_configured` (session marked `failed`, no provider call).
+- No routing, gate, quota, retry, or adapter code changed in Phase 4 beyond the default-provider config value and the `default_provider` field in `get_health()`.
+
 ---
 
-*End of AI_PROVIDER_ARCHITECTURE.md — Phase 3, 2026-12-09.*
+*End of AI_PROVIDER_ARCHITECTURE.md — Phase 4, 2026-12-09.*

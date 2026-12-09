@@ -272,6 +272,10 @@ export const IoPointSchema = z.object({
 export type IoPoint = z.infer<typeof IoPointSchema>;
 
 export const AiHealthSchema = z.object({
+  /** Default provider reported by the gateway (Phase 4: "gemini" per Md). */
+  default_provider: z.string().nullable().optional(),
+  /** Default model, when the gateway reports one (Phase 4: unset). */
+  default_model: z.string().nullable().optional(),
   status: z.string(),
   providers: z
     .record(z.object({ configured: z.boolean(), model: z.string().nullable().optional() }))
@@ -287,6 +291,10 @@ export type AiHealth = z.infer<typeof AiHealthSchema>;
  * shape change. `legacyProviderHealthy` resolves the two spellings.
  */
 export const LegacyAiHealthSchema = z.object({
+  /** Default provider reported by the gateway (Phase 4: "gemini" per Md). */
+  default_provider: z.string().nullable().optional(),
+  /** Default model, when the gateway reports one (Phase 4: unset). */
+  default_model: z.string().nullable().optional(),
   providers: z
     .record(
       z.object({
@@ -1806,11 +1814,14 @@ export async function approveControlSequence(
 
 // ---------------------------------------------------------------------- HLC
 // API_SPECIFICATION.md §18, DATABASE_SCHEMA.md §7.3.
-// HLC = "High-level check / logic record" per DATABASE_SCHEMA §7.3 —
-// the exact expansion is still awaiting confirmation at the Phase 0
-// gate, so the UI says so and does not invent a different expansion.
+// HLC = Hot Loop Check (confirmed by Md 2026-12-09, Phase 4 revision of
+// the Phase 3 "high-level check/logic record" wording): a loop check with
+// the control loop energised/live, verifying the full loop sensor →
+// controller logic → actuator/output, including interlocks/alarms.
+// check_type: full_loop | input | output | interlock | alarm | other.
+// outcome: pass | fail | partial | not_run (default not_run).
 // issue_status: open | in_progress | resolved | verified | closed |
-// rejected.
+// rejected. `result` is the notes/outcome text.
 export const HlcRecordSchema = z.object({
   check_type: z.string().nullable().optional(),
   control_sequence_id: z.string().nullable().optional(),
@@ -1820,6 +1831,9 @@ export const HlcRecordSchema = z.object({
   id: z.string(),
   io_point_ids: z.array(z.string()).optional(),
   organisation_id: z.string().optional(),
+  outcome: z.string().optional(),
+  performed_at: z.string().nullable().optional(),
+  performed_by: z.string().nullable().optional(),
   project_id: z.string(),
   reference: z.string(),
   result: z.string().nullable().optional(),
@@ -1834,6 +1848,9 @@ export type HlcRecordInput = {
   control_sequence_id?: string;
   description?: string;
   io_point_ids?: string[];
+  outcome?: string;
+  performed_at?: string;
+  performed_by?: string;
   reference: string;
   title: string;
 };
@@ -1892,7 +1909,7 @@ export async function getHlcRecord(
 export async function updateHlcRecord(
   projectId: string,
   hlcId: string,
-  patch: { check_type?: string; control_sequence_id?: string | null; description?: string; io_point_ids?: string[]; result?: string | null; status?: string; title?: string },
+  patch: { check_type?: string; control_sequence_id?: string | null; description?: string; io_point_ids?: string[]; outcome?: string; performed_at?: string | null; performed_by?: string | null; result?: string | null; status?: string; title?: string },
   organisationId?: string,
 ): Promise<HlcRecord> {
   return requestJson(hlcItemPath(hlcId), HlcRecordSchema, {
@@ -1907,6 +1924,782 @@ export async function deleteHlcRecord(
   organisationId?: string,
 ): Promise<void> {
   await requestJson(hlcItemPath(hlcId), z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+// ------------------------------------------------- test cases / executions
+// API_SPECIFICATION.md §19, DATABASE_SCHEMA.md §8 (Phase 4).
+// FAT / SFAT (Site Factory Acceptance Test) / SAT, discriminated by
+// test_type. Executions are immutable history — there is no PATCH for
+// an execution; a failed run is re-run as a new execution. Sign-off is
+// a separate action: witness and approver roles, one sign-off per role
+// (a second sign-off with the same role is 409; signing off a
+// non-passed execution is 422).
+//
+// Contract routes are nested under the project, as in the task brief:
+//   /api/v1/projects/{id}/test-cases[/{test_case_id}]
+//   /api/v1/projects/{id}/test-cases/{test_case_id}/executions[/{execution_id}]
+//   POST .../executions/{execution_id}/sign-off {role: "witness"|"approver"}
+// Executions list with cursor pagination (not the page envelope).
+export const TEST_TYPES = ["fat", "sfat", "sat"] as const;
+export const TEST_CASE_STATUSES = ["draft", "ready", "deprecated"] as const;
+/**
+ * Execution statuses (real backend, app/models/testing.py): the task
+ * brief said pass/fail, but the backend uses passed/failed (plus
+ * not_run/in_progress). Step results are still pass/fail/skip/blocked.
+ */
+export const TEST_EXECUTION_STATUSES = ["not_run", "in_progress", "passed", "failed", "blocked", "skipped"] as const;
+export const STEP_RESULTS = ["pass", "fail", "skip", "blocked"] as const;
+
+/** One ordered step of a test case (DATABASE_SCHEMA §8.1). */
+export const TestStepSchema = z
+  .object({
+    action: z.string().nullable().optional(),
+    expected: z.string().nullable().optional(),
+    step: z.union([z.number(), z.string()]).optional(),
+  })
+  .passthrough();
+export type TestStep = z.infer<typeof TestStepSchema>;
+
+/** One per-step result recorded on an execution (backend returns `notes: null` when unset). */
+export const StepResultSchema = z
+  .object({
+    notes: z.string().nullable().optional(),
+    result: z.string(),
+    step: z.union([z.number(), z.string()]),
+  })
+  .passthrough();
+export type StepResult = z.infer<typeof StepResultSchema>;
+
+export const TestExecutionSchema = z.object({
+  approved_at: z.string().nullable().optional(),
+  approved_by: z.string().nullable().optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  evidence_storage_key: z.string().nullable().optional(),
+  executed_at: z.string().nullable().optional(),
+  executed_by: z.string().nullable().optional(),
+  id: z.string(),
+  result_notes: z.string().nullable().optional(),
+  status: z.string(),
+  step_results: z.array(StepResultSchema).optional(),
+  test_case_id: z.string(),
+  witnessed_at: z.string().nullable().optional(),
+  witnessed_by: z.string().nullable().optional(),
+});
+export type TestExecution = z.infer<typeof TestExecutionSchema>;
+
+/** Summary of the most recent execution, carried on a test case GET. */
+export const LatestExecutionSchema = z
+  .object({
+    executed_at: z.string().nullable().optional(),
+    executed_by: z.string().nullable().optional(),
+    id: z.string().optional(),
+    status: z.string().optional(),
+  })
+  .passthrough();
+export type LatestExecution = z.infer<typeof LatestExecutionSchema>;
+
+export const TestCaseSchema = z.object({
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  expected_result: z.string().nullable().optional(),
+  id: z.string(),
+  io_point_ids: z.array(z.string()).optional(),
+  latest_execution: LatestExecutionSchema.nullable().optional(),
+  organisation_id: z.string().optional(),
+  preconditions: z.string().nullable().optional(),
+  project_id: z.string(),
+  reference: z.string(),
+  requirement_ids: z.array(z.string()).optional(),
+  status: z.string(),
+  steps: z.array(TestStepSchema).optional(),
+  test_type: z.string(),
+  title: z.string(),
+  updated_at: z.string().optional(),
+});
+export type TestCase = z.infer<typeof TestCaseSchema>;
+
+export type TestCaseInput = {
+  description?: string;
+  expected_result?: string;
+  io_point_ids?: string[];
+  preconditions?: string;
+  reference: string;
+  requirement_ids?: string[];
+  steps: TestStep[];
+  test_type: string;
+  title: string;
+};
+
+/** Cursor page (executions list): `{items, next_cursor}` — no total. */
+export function cursorPageSchema<T>(itemSchema: z.ZodType<T>) {
+  return z.object({
+    items: z.array(itemSchema),
+    next_cursor: z.string().nullable().optional(),
+  });
+}
+export type CursorPage<T> = {
+  items: T[];
+  next_cursor?: string | null;
+};
+
+function testCaseCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/test-cases`;
+}
+
+function testCaseItemPath(projectId: string, testCaseId: string): string {
+  return `${testCaseCollectionPath(projectId)}/${encodeURIComponent(testCaseId)}`;
+}
+
+function executionCollectionPath(projectId: string, testCaseId: string): string {
+  return `${testCaseItemPath(projectId, testCaseId)}/executions`;
+}
+
+export async function listTestCases(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { search?: string; status?: string; test_type?: string } = {},
+): Promise<Page<TestCase>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.test_type) params.set("test_type", filters.test_type);
+  if (filters.status) params.set("status", filters.status);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${testCaseCollectionPath(projectId)}?${params.toString()}`, pageSchema(TestCaseSchema), {
+    organisationId,
+  });
+}
+
+export async function createTestCase(
+  projectId: string,
+  input: TestCaseInput,
+  organisationId?: string,
+): Promise<TestCase> {
+  return requestJson(testCaseCollectionPath(projectId), TestCaseSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getTestCase(
+  projectId: string,
+  testCaseId: string,
+  organisationId?: string,
+): Promise<TestCase> {
+  return requestJson(testCaseItemPath(projectId, testCaseId), TestCaseSchema, { organisationId });
+}
+
+export async function updateTestCase(
+  projectId: string,
+  testCaseId: string,
+  // Real backend (app/schemas/testing.py TestCaseUpdate, extra=forbid):
+  // PATCH accepts title/description/preconditions/steps/
+  // expected_result/status/requirement_ids/io_point_ids only — NOT
+  // test_type or reference. Create accepts no `status` (always draft).
+  patch: Partial<TestCaseInput> & { status?: string },
+  organisationId?: string,
+): Promise<TestCase> {
+  return requestJson(testCaseItemPath(projectId, testCaseId), TestCaseSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteTestCase(
+  projectId: string,
+  testCaseId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(testCaseItemPath(projectId, testCaseId), z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+export async function listTestExecutions(
+  projectId: string,
+  testCaseId: string,
+  organisationId?: string,
+  cursor?: string,
+  status?: string,
+): Promise<CursorPage<TestExecution>> {
+  const params = new URLSearchParams();
+  if (cursor) params.set("cursor", cursor);
+  if (status) params.set("status", status);
+  const qs = params.toString();
+  return requestJson(
+    `${executionCollectionPath(projectId, testCaseId)}${qs ? `?${qs}` : ""}`,
+    cursorPageSchema(TestExecutionSchema),
+    { organisationId },
+  );
+}
+
+export type TestExecutionInput = {
+  executed_at?: string;
+  result_notes?: string;
+  status: string;
+  step_results?: StepResult[];
+};
+
+export async function createTestExecution(
+  projectId: string,
+  testCaseId: string,
+  input: TestExecutionInput,
+  organisationId?: string,
+): Promise<TestExecution> {
+  return requestJson(executionCollectionPath(projectId, testCaseId), TestExecutionSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getTestExecution(
+  projectId: string,
+  testCaseId: string,
+  executionId: string,
+  organisationId?: string,
+): Promise<TestExecution> {
+  return requestJson(
+    `${executionCollectionPath(projectId, testCaseId)}/${encodeURIComponent(executionId)}`,
+    TestExecutionSchema,
+    { organisationId },
+  );
+}
+
+/** Sign off an execution as witness or approver (second same-role → 409; non-passed → 422). */
+export async function signOffTestExecution(
+  projectId: string,
+  testCaseId: string,
+  executionId: string,
+  role: "witness" | "approver",
+  organisationId?: string,
+): Promise<TestExecution> {
+  return requestJson(
+    `${executionCollectionPath(projectId, testCaseId)}/${encodeURIComponent(executionId)}/sign-off`,
+    TestExecutionSchema,
+    { init: { method: "POST", ...jsonBody({ role }) }, organisationId },
+  );
+}
+
+// --------------------------------------------------------------------- HVAC
+// API_SPECIFICATION.md §20, DATABASE_SCHEMA.md §9.1 (Phase 4).
+// HVAC profiles are engineering data (schedules, setpoints, operating
+// modes) — not a live control path. The template library is built-in
+// templates the backend serves; applying one creates real
+// system/equipment/IO-point/profile/control-sequence rows, which the UI
+// labels template-derived drafts until a human reviews them.
+export const HVAC_PROFILE_TYPES = ["schedule", "setpoint", "operating_mode", "other"] as const;
+
+export const HvacProfileSchema = z.object({
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  equipment_id: z.string().nullable().optional(),
+  id: z.string(),
+  name: z.string(),
+  organisation_id: z.string().optional(),
+  profile_type: z.string(),
+  project_id: z.string(),
+  settings: z.record(z.unknown()).optional(),
+  system_id: z.string().nullable().optional(),
+  updated_at: z.string().optional(),
+});
+export type HvacProfile = z.infer<typeof HvacProfileSchema>;
+
+export type HvacProfileInput = {
+  equipment_id?: string;
+  name: string;
+  profile_type: string;
+  settings?: Record<string, unknown>;
+  system_id?: string;
+};
+
+export const HvacTemplateSchema = z.object({
+  description: z.string().nullable().optional(),
+  equipment: z.array(z.unknown()).optional(),
+  io_points: z.array(z.unknown()).optional(),
+  key: z.string(),
+  name: z.string(),
+  sequence_outline: z.string().nullable().optional(),
+  system_type: z.string().nullable().optional(),
+});
+export type HvacTemplate = z.infer<typeof HvacTemplateSchema>;
+
+export const HvacTemplateApplyResultSchema = z.object({
+  control_sequence_id: z.string().nullable().optional(),
+  equipment_ids: z.array(z.string()).optional(),
+  io_point_ids: z.array(z.string()).optional(),
+  profile_ids: z.array(z.string()).optional(),
+  system_id: z.string().nullable().optional(),
+});
+export type HvacTemplateApplyResult = z.infer<typeof HvacTemplateApplyResultSchema>;
+
+function hvacProfileCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/hvac-profiles`;
+}
+
+function hvacTemplateCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/hvac-templates`;
+}
+
+export async function listHvacProfiles(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { equipment_id?: string; profile_type?: string; system_id?: string } = {},
+): Promise<Page<HvacProfile>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.system_id) params.set("system_id", filters.system_id);
+  if (filters.equipment_id) params.set("equipment_id", filters.equipment_id);
+  if (filters.profile_type) params.set("profile_type", filters.profile_type);
+  return requestJson(`${hvacProfileCollectionPath(projectId)}?${params.toString()}`, pageSchema(HvacProfileSchema), {
+    organisationId,
+  });
+}
+
+export async function createHvacProfile(
+  projectId: string,
+  input: HvacProfileInput,
+  organisationId?: string,
+): Promise<HvacProfile> {
+  return requestJson(hvacProfileCollectionPath(projectId), HvacProfileSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getHvacProfile(
+  projectId: string,
+  profileId: string,
+  organisationId?: string,
+): Promise<HvacProfile> {
+  // Item routes are FLAT (/hvac-profiles/{id}) — only the collection
+  // and the template routes are nested under the project (real backend,
+  // app/api/v1/hvac.py). The task contract's nested item routes do not
+  // exist; see the drift note in the final report.
+  return requestJson(`/api/v1/hvac-profiles/${encodeURIComponent(profileId)}`, HvacProfileSchema, {
+    organisationId,
+  });
+}
+
+export async function updateHvacProfile(
+  projectId: string,
+  profileId: string,
+  patch: Partial<HvacProfileInput>,
+  organisationId?: string,
+): Promise<HvacProfile> {
+  return requestJson(`/api/v1/hvac-profiles/${encodeURIComponent(profileId)}`, HvacProfileSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteHvacProfile(
+  projectId: string,
+  profileId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(`/api/v1/hvac-profiles/${encodeURIComponent(profileId)}`, z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+export async function listHvacTemplates(
+  projectId: string,
+  organisationId?: string,
+): Promise<HvacTemplate[]> {
+  return requestJson(hvacTemplateCollectionPath(projectId), z.array(HvacTemplateSchema), {
+    organisationId,
+  });
+}
+
+export type HvacTemplateApplyInput = {
+  building_id?: string;
+  name_prefix?: string;
+  system_name?: string;
+};
+
+export async function applyHvacTemplate(
+  projectId: string,
+  key: string,
+  input: HvacTemplateApplyInput,
+  organisationId?: string,
+): Promise<HvacTemplateApplyResult> {
+  return requestJson(
+    `${hvacTemplateCollectionPath(projectId)}/${encodeURIComponent(key)}/apply`,
+    HvacTemplateApplyResultSchema,
+    { init: { method: "POST", ...jsonBody(input) }, organisationId },
+  );
+}
+
+// ------------------------------------------------- BACnet / Modbus (offline)
+// API_SPECIFICATION.md §21, DATABASE_SCHEMA.md §9.2–9.3 (Phase 4).
+// OFFLINE TOOLS ONLY — no endpoint here opens a live network connection
+// to a device; mappings are imported/exported/validated as files.
+export const BACNET_OBJECT_TYPES = [
+  "analog-input",
+  "analog-output",
+  "analog-value",
+  "binary-input",
+  "binary-output",
+  "binary-value",
+  "multi-state-input",
+  "multi-state-output",
+  "other",
+] as const;
+export const MODBUS_REGISTER_TYPES = [
+  "coil",
+  "discrete_input",
+  "holding_register",
+  "input_register",
+] as const;
+export const MODBUS_DATA_TYPES = [
+  "uint16",
+  "int16",
+  "uint32",
+  "int32",
+  "float32",
+  "bool",
+] as const;
+
+export const BacnetMappingSchema = z.object({
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  device_instance: z.number().nullable().optional(),
+  id: z.string(),
+  io_point_id: z.string().nullable().optional(),
+  object_instance: z.number().nullable().optional(),
+  object_name: z.string().nullable().optional(),
+  object_type: z.string().nullable().optional(),
+  organisation_id: z.string().optional(),
+  project_id: z.string(),
+  source_file_storage_key: z.string().nullable().optional(),
+  updated_at: z.string().optional(),
+});
+export type BacnetMapping = z.infer<typeof BacnetMappingSchema>;
+
+export const ModbusMappingSchema = z.object({
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  data_type: z.string().nullable().optional(),
+  device_address: z.number().nullable().optional(),
+  id: z.string(),
+  io_point_id: z.string().nullable().optional(),
+  organisation_id: z.string().optional(),
+  project_id: z.string(),
+  register_address: z.number().nullable().optional(),
+  register_type: z.string().nullable().optional(),
+  source_file_storage_key: z.string().nullable().optional(),
+  updated_at: z.string().optional(),
+});
+export type ModbusMapping = z.infer<typeof ModbusMappingSchema>;
+
+export type ProtocolKind = "bacnet" | "modbus";
+
+export type BacnetMappingInput = {
+  device_instance?: number;
+  io_point_id?: string;
+  object_instance?: number;
+  object_name?: string;
+  object_type?: string;
+};
+
+export type ModbusMappingInput = {
+  data_type?: string;
+  device_address?: number;
+  io_point_id?: string;
+  register_address?: number;
+  register_type?: string;
+};
+
+/** One per-row import error — the backend may return a string or an object. */
+export const ProtocolImportErrorSchema = z.union([
+  z.string(),
+  z
+    .object({
+      errors: z.array(z.string()).optional(),
+      message: z.string().optional(),
+      row: z.number().optional(),
+      tag: z.string().optional(),
+    })
+    .passthrough(),
+]);
+export type ProtocolImportError = z.infer<typeof ProtocolImportErrorSchema>;
+
+export const ProtocolImportSummarySchema = z.object({
+  created: z.number(),
+  errors: z.array(ProtocolImportErrorSchema),
+  skipped: z.number(),
+});
+export type ProtocolImportSummary = z.infer<typeof ProtocolImportSummarySchema>;
+
+function protocolCollectionPath(kind: ProtocolKind, projectId: string): string {
+  const segment = kind === "bacnet" ? "bacnet-mappings" : "modbus-mappings";
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/${segment}`;
+}
+
+export async function listBacnetMappings(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { io_point_id?: string; object_type?: string; search?: string } = {},
+): Promise<Page<BacnetMapping>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.io_point_id) params.set("io_point_id", filters.io_point_id);
+  if (filters.object_type) params.set("object_type", filters.object_type);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${protocolCollectionPath("bacnet", projectId)}?${params.toString()}`, pageSchema(BacnetMappingSchema), {
+    organisationId,
+  });
+}
+
+export async function listModbusMappings(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { io_point_id?: string; register_type?: string; search?: string } = {},
+): Promise<Page<ModbusMapping>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.io_point_id) params.set("io_point_id", filters.io_point_id);
+  if (filters.register_type) params.set("register_type", filters.register_type);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${protocolCollectionPath("modbus", projectId)}?${params.toString()}`, pageSchema(ModbusMappingSchema), {
+    organisationId,
+  });
+}
+
+export async function createBacnetMapping(
+  projectId: string,
+  input: BacnetMappingInput,
+  organisationId?: string,
+): Promise<BacnetMapping> {
+  return requestJson(protocolCollectionPath("bacnet", projectId), BacnetMappingSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function createModbusMapping(
+  projectId: string,
+  input: ModbusMappingInput,
+  organisationId?: string,
+): Promise<ModbusMapping> {
+  return requestJson(protocolCollectionPath("modbus", projectId), ModbusMappingSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getBacnetMapping(
+  projectId: string,
+  mappingId: string,
+  organisationId?: string,
+): Promise<BacnetMapping> {
+  // Item routes are FLAT (/bacnet-mappings/{id}) — only the collection,
+  // import, export and validate routes are nested under the project
+  // (real backend, app/api/v1/protocols.py). The task contract's nested
+  // item routes do not exist; see the drift note in the final report.
+  return requestJson(`/api/v1/bacnet-mappings/${encodeURIComponent(mappingId)}`, BacnetMappingSchema, {
+    organisationId,
+  });
+}
+
+export async function getModbusMapping(
+  projectId: string,
+  mappingId: string,
+  organisationId?: string,
+): Promise<ModbusMapping> {
+  return requestJson(`/api/v1/modbus-mappings/${encodeURIComponent(mappingId)}`, ModbusMappingSchema, {
+    organisationId,
+  });
+}
+
+export async function updateBacnetMapping(
+  projectId: string,
+  mappingId: string,
+  patch: Partial<BacnetMappingInput>,
+  organisationId?: string,
+): Promise<BacnetMapping> {
+  return requestJson(`/api/v1/bacnet-mappings/${encodeURIComponent(mappingId)}`, BacnetMappingSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function updateModbusMapping(
+  projectId: string,
+  mappingId: string,
+  patch: Partial<ModbusMappingInput>,
+  organisationId?: string,
+): Promise<ModbusMapping> {
+  return requestJson(`/api/v1/modbus-mappings/${encodeURIComponent(mappingId)}`, ModbusMappingSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteBacnetMapping(
+  projectId: string,
+  mappingId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(`/api/v1/bacnet-mappings/${encodeURIComponent(mappingId)}`, z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+export async function deleteModbusMapping(
+  projectId: string,
+  mappingId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(`/api/v1/modbus-mappings/${encodeURIComponent(mappingId)}`, z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+/** CSV import (multipart) — returns created/skipped plus per-row errors. */
+export async function importProtocolMappings(
+  kind: ProtocolKind,
+  projectId: string,
+  file: File,
+  organisationId?: string,
+): Promise<ProtocolImportSummary> {
+  const form = new FormData();
+  form.append("file", file);
+  return requestForm(
+    `${protocolCollectionPath(kind, projectId)}/import`,
+    form,
+    ProtocolImportSummarySchema,
+    { organisationId },
+  );
+}
+
+/** CSV export — plain anchor href through the proxy (cookies carry auth). */
+export function getProtocolExportUrl(kind: ProtocolKind, projectId: string): string {
+  return buildProxyUrl(`${protocolCollectionPath(kind, projectId)}/export`);
+}
+
+/** JSON validation: post parsed CSV rows, get per-row issues back. */
+export async function validateProtocolMappings(
+  kind: ProtocolKind,
+  projectId: string,
+  rows: Record<string, unknown>[],
+  organisationId?: string,
+): Promise<ValidateResponse> {
+  return requestJson(`${protocolCollectionPath(kind, projectId)}/validate`, ValidateResponseSchema, {
+    init: { method: "POST", ...jsonBody({ rows }) },
+    organisationId,
+  });
+}
+
+// ------------------------------------------------------------------ reports
+// API_SPECIFICATION.md §30 (Phase 4). Reports generate asynchronously
+// (Celery in production; the client polls GET /{id} until the status
+// leaves pending/processing, then downloads the file).
+export const REPORT_TYPES = ["project_summary", "io_list", "test_summary"] as const;
+export const REPORT_STATUSES = ["pending", "processing", "completed", "failed"] as const;
+
+export const ReportSchema = z.object({
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  generated_at: z.string().nullable().optional(),
+  generated_by: z.string().nullable().optional(),
+  id: z.string(),
+  name: z.string(),
+  organisation_id: z.string().optional(),
+  parameters: z.record(z.unknown()).optional(),
+  project_id: z.string().nullable().optional(),
+  report_type: z.string(),
+  status: z.string(),
+  storage_key: z.string().nullable().optional(),
+  updated_at: z.string().optional(),
+});
+export type Report = z.infer<typeof ReportSchema>;
+
+export type ReportInput = {
+  name: string;
+  parameters?: Record<string, unknown>;
+  report_type: string;
+};
+
+function reportCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/reports`;
+}
+
+export async function listReports(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { report_type?: string; status?: string } = {},
+): Promise<Page<Report>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.report_type) params.set("report_type", filters.report_type);
+  if (filters.status) params.set("status", filters.status);
+  return requestJson(`${reportCollectionPath(projectId)}?${params.toString()}`, pageSchema(ReportSchema), {
+    organisationId,
+  });
+}
+
+/** Request a report — 202 with the report in `pending` status. */
+export async function createReport(
+  projectId: string,
+  input: ReportInput,
+  organisationId?: string,
+): Promise<Report> {
+  return requestJson(reportCollectionPath(projectId), ReportSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getReport(
+  projectId: string,
+  reportId: string,
+  organisationId?: string,
+): Promise<Report> {
+  return requestJson(`${reportCollectionPath(projectId)}/${encodeURIComponent(reportId)}`, ReportSchema, {
+    organisationId,
+  });
+}
+
+/** Download the generated file (once status=completed) — anchor href through the proxy. */
+export function getReportDownloadUrl(projectId: string, reportId: string): string {
+  return buildProxyUrl(`${reportCollectionPath(projectId)}/${encodeURIComponent(reportId)}/download`);
+}
+
+export async function deleteReport(
+  projectId: string,
+  reportId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(`${reportCollectionPath(projectId)}/${encodeURIComponent(reportId)}`, z.void(), {
     init: { method: "DELETE" },
     organisationId,
   });

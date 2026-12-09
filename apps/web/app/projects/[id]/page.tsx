@@ -1046,10 +1046,38 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
           </CardContent>
         </Card>
         <Card>
-          <CardHeader><CardTitle>HLC records</CardTitle></CardHeader>
+          <CardHeader><CardTitle>Hot Loop Check (HLC)</CardTitle></CardHeader>
           <CardContent className="text-sm text-slate-400">
-            <p>High-level check / logic records linked to sequences and IO points.</p>
-            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/hlc`}>Open HLC records →</Link>
+            <p>Hot Loop Checks — live-loop verification of sensor → controller → actuator, with outcome, tester and date.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/hlc`}>Open Hot Loop Checks →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Test cases — FAT / SFAT / SAT</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Acceptance test cases with ordered steps, execution history and witness/approver sign-off.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/tests`}>Open test cases →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>HVAC profiles &amp; templates</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Schedule, setpoint and operating-mode profiles, plus the built-in AHU/FCU/VAV template library.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/hvac`}>Open HVAC →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>BACnet / Modbus — offline tools</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Offline point mappings: import, export and validation. No live device connection.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/protocols`}>Open protocols →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Reports</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Project summary, IO list and test summary reports, generated asynchronously.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/reports`}>Open reports →</Link>
           </CardContent>
         </Card>
       </div>

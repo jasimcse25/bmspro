@@ -1,14 +1,17 @@
-"""HLC (high-level check/logic record) API schemas (API_SPECIFICATION §18).
+"""HLC (Hot Loop Check) API schemas (API_SPECIFICATION §18).
 
-The exact expansion of "HLC" is STILL unconfirmed by Md — this module
-uses the schema's "high-level check/logic record" wording and nothing
-else (see IMPLEMENTATION_STATUS.md, Phase 3 handover note).
+HLC = Hot Loop Check, confirmed by Md 2026-12-09 (Phase 4 revision of
+the Phase 3 "high-level check/logic record" wording). A Hot Loop Check
+verifies the full live loop sensor/input → controller logic →
+actuator/output for a control sequence; `outcome` records the
+per-check result, `performed_by`/`performed_at` record the tester and
+date, and `result` is the notes/outcome text.
 """
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.hlc import HLC_CHECK_TYPES, HLC_STATUSES
+from app.models.hlc import HLC_CHECK_TYPES, HLC_OUTCOMES, HLC_STATUSES
 
 
 class HlcCreate(BaseModel):
@@ -19,6 +22,9 @@ class HlcCreate(BaseModel):
     check_type: str | None = Field(default=None, pattern="|".join(HLC_CHECK_TYPES))
     control_sequence_id: str | None = None
     io_point_ids: list[str] = Field(default_factory=list)
+    outcome: str = Field(default="not_run", pattern="|".join(HLC_OUTCOMES))
+    performed_by: str | None = None
+    performed_at: datetime | None = None
 
 
 class HlcUpdate(BaseModel):
@@ -28,6 +34,9 @@ class HlcUpdate(BaseModel):
     check_type: str | None = Field(default=None, pattern="|".join(HLC_CHECK_TYPES))
     status: str | None = Field(default=None, pattern="|".join(HLC_STATUSES))
     result: str | None = None
+    outcome: str | None = Field(default=None, pattern="|".join(HLC_OUTCOMES))
+    performed_by: str | None = None
+    performed_at: datetime | None = None
     control_sequence_id: str | None = None
     io_point_ids: list[str] | None = None
 
@@ -44,6 +53,9 @@ class HlcRead(BaseModel):
     check_type: str | None = None
     status: str
     result: str | None = None
+    outcome: str = "not_run"
+    performed_by: str | None = None
+    performed_at: datetime | None = None
     io_point_ids: list[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime

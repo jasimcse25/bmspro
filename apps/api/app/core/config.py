@@ -54,15 +54,19 @@ class Settings(BaseSettings):
     local_ai_api_key: str = ""
 
     # --- AI gateway routing (Phase 3, AI_PROVIDER_ARCHITECTURE §5) ---
-    # NO provider is hardcoded as the default anywhere in code: every
-    # routing value below defaults to "" (unset). With all of them unset
-    # the gateway reports not_configured and refuses AI work honestly.
-    # The default provider/model is still an open question for Md
-    # (FINAL_ARCHITECTURE §18 Q3); a deployment sets these in env.
+    # Default provider question CLOSED — Gemini, decided by Md
+    # 2026-12-09 (FINAL_ARCHITECTURE §18 Q3). No key is configured by
+    # default, so with no GOOGLE_API_KEY the gateway still honestly
+    # reports Gemini `not_configured` and refuses AI work.
+    # Model + fallback list still open: AI_DEFAULT_MODEL is empty, so
+    # an unset model falls back to the Gemini adapter's built-in
+    # default model (`gemini-2.0-flash`, see
+    # app/ai/providers/gemini.py); do NOT hardcode a model version
+    # here. Fallback list stays empty (no approved fallback yet).
     # Per-task overrides win over the default; an explicit per-request
     # provider/model preference wins over both (routing may still
     # override it for task requirements / allowlist / health).
-    ai_default_provider: str = ""
+    ai_default_provider: str = "gemini"
     ai_default_model: str = ""
     ai_analyse_provider: str = ""
     ai_analyse_model: str = ""

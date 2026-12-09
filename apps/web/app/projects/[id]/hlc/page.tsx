@@ -16,6 +16,7 @@ import {
   getProject,
   listControlSequences,
   listHlcRecords,
+  listMemberships,
   updateHlcRecord,
   type HlcRecord,
 } from "@/lib/api";
@@ -23,7 +24,22 @@ import { useRequireAuth } from "@/lib/auth";
 
 const CAN_WRITE = ["owner", "admin", "engineer"];
 const CAN_DELETE = ["owner", "admin"];
-const CHECK_TYPES = ["logic", "interlock", "alarm", "energy", "other"];
+const CHECK_TYPES = ["full_loop", "input", "output", "interlock", "alarm", "other"];
+const CHECK_TYPE_LABELS: Record<string, string> = {
+  alarm: "alarm",
+  full_loop: "full loop",
+  input: "input",
+  interlock: "interlock",
+  other: "other",
+  output: "output",
+};
+const OUTCOMES = ["pass", "fail", "partial", "not_run"];
+const OUTCOME_LABELS: Record<string, string> = {
+  fail: "fail",
+  not_run: "not run",
+  partial: "partial",
+  pass: "pass",
+};
 const STATUSES = ["open", "in_progress", "resolved", "verified", "closed", "rejected"];
 
 function errorText(cause: unknown): string {
@@ -39,12 +55,12 @@ function statusBadge(status: string) {
 }
 
 /**
- * HLC records (Phase 3, DATABASE_SCHEMA.md §7.3): a high-level check /
- * logic record linked to a control sequence and to IO points.
- *
- * NOTE: the exact expansion of "HLC" is still awaiting confirmation at
- * the Phase 0 gate — this page uses the schema's wording ("High-level
- * check / logic record") and does not invent a different expansion.
+ * HLC = Hot Loop Check (confirmed by Md 2026-12-09, Phase 4 revision of
+ * the Phase 3 "high-level check / logic record" wording). A Hot Loop
+ * Check is a loop check with the control loop energised/live, verifying
+ * the full loop sensor → controller logic → actuator/output, including
+ * interlocks/alarms — for a control sequence, linked to its IO points,
+ * with a per-check outcome, tester, date, and notes.
  */
 export default function HlcPage({ params }: { params: Promise<{ id: string }> }) {
   const { id: projectId } = use(params);
@@ -80,16 +96,26 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
     queryFn: () => getIoPointsForProject(projectId, orgId, 1, 100),
     queryKey: ["io-points", projectId, orgId, 1, 100],
   });
+  // `performed_by` is a user id (the backend validates it against the
+  // users table), so the form offers the organisation's members.
+  const membersQuery = useQuery({
+    enabled: auth.isAuthenticated && Boolean(orgId),
+    queryFn: () => listMemberships(orgId as string, 1, 100),
+    queryKey: ["memberships", orgId, 1, 100],
+  });
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [reference, setReference] = useState("");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-  const [checkType, setCheckType] = useState("logic");
+  const [checkType, setCheckType] = useState("full_loop");
   const [controlSequenceId, setControlSequenceId] = useState("");
   const [selectedIoIds, setSelectedIoIds] = useState<string[]>([]);
   const [status, setStatus] = useState("open");
   const [result, setResult] = useState("");
+  const [outcome, setOutcome] = useState("not_run");
+  const [performedBy, setPerformedBy] = useState("");
+  const [performedAt, setPerformedAt] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -100,11 +126,14 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
     setReference("");
     setTitle("");
     setDescription("");
-    setCheckType("logic");
+    setCheckType("full_loop");
     setControlSequenceId("");
     setSelectedIoIds([]);
     setStatus("open");
     setResult("");
+    setOutcome("not_run");
+    setPerformedBy("");
+    setPerformedAt("");
   }
 
   function startEdit(h: HlcRecord) {
@@ -112,11 +141,15 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
     setReference(h.reference);
     setTitle(h.title);
     setDescription(h.description ?? "");
-    setCheckType(h.check_type ?? "logic");
+    setCheckType(h.check_type ?? "full_loop");
     setControlSequenceId(h.control_sequence_id ?? "");
     setSelectedIoIds(h.io_point_ids ?? []);
     setStatus(h.status);
     setResult(h.result ?? "");
+    setOutcome(h.outcome ?? "not_run");
+    setPerformedBy(h.performed_by ?? "");
+    // datetime-local needs "YYYY-MM-DDTHH:mm"; the API returns ISO.
+    setPerformedAt(h.performed_at ? h.performed_at.slice(0, 16) : "");
     setFormError(null);
   }
 
@@ -138,6 +171,9 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
             control_sequence_id: controlSequenceId || null,
             description: description.trim() || undefined,
             io_point_ids: selectedIoIds,
+            outcome,
+            performed_at: performedAt ? new Date(performedAt).toISOString() : null,
+            performed_by: performedBy.trim() || null,
             result: result.trim() || null,
             status,
             title: title.trim(),
@@ -152,6 +188,9 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
             control_sequence_id: controlSequenceId || undefined,
             description: description.trim() || undefined,
             io_point_ids: selectedIoIds,
+            outcome,
+            performed_at: performedAt ? new Date(performedAt).toISOString() : undefined,
+            performed_by: performedBy.trim() || undefined,
             reference: reference.trim(),
             title: title.trim(),
           },
@@ -206,25 +245,28 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
     const p = (ioQuery.data?.items ?? []).find((x) => x.id === ioId);
     return p ? `${p.name}${p.tag ? ` (${p.tag})` : ""}` : ioId;
   };
+  const memberLabel = (userId: string | null | undefined) => {
+    if (!userId) return "—";
+    const m = (membersQuery.data?.items ?? []).find((x) => x.user_id === userId);
+    if (m?.user) return `${m.user.full_name} (${m.user.email})`;
+    return userId;
+  };
 
   return (
     <div>
       <Link className="text-sm text-sky-400 hover:underline" href={`/projects/${projectId}`}>← {project.name}</Link>
-      <h1 className="mt-3 text-2xl font-bold text-slate-50">HLC records</h1>
+      <h1 className="mt-3 text-2xl font-bold text-slate-50">Hot Loop Check (HLC)</h1>
       <p className="mt-1 text-sm text-slate-400">
-        High-level check / logic records for {project.name} — each linked to a control sequence
-        and to IO points, with a status and a recorded result.
-      </p>
-      <p className="mt-2 rounded-md border border-slate-800 px-3 py-2 text-xs text-slate-500" role="note">
-        Note: the exact meaning of “HLC” is awaiting confirmation — this page follows the
-        database schema, which defines HLC records as high-level check / logic records. If the
-        confirmed meaning differs, the wording will be updated by migration, not reinterpreted here.
+        Hot Loop Checks for {project.name} — a loop check with the control loop energised/live,
+        verifying the full loop sensor → controller logic → actuator/output, including
+        interlocks/alarms. Each check is linked to a control sequence and to IO points, with an
+        outcome, tester, date, and notes.
       </p>
 
       <Card className="mt-6">
         <CardHeader>
-          <CardTitle>HLC records ({hlcQuery.data?.total_items ?? "…"})</CardTitle>
-          <CardDescription>Status and result are updated from the edit form below.</CardDescription>
+          <CardTitle>Hot Loop Checks ({hlcQuery.data?.total_items ?? "…"})</CardTitle>
+          <CardDescription>Outcome, tester and date are recorded with each check; status and notes are updated from the edit form below.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <select
@@ -248,7 +290,7 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
           )}
           {actionError && <p className="text-sm text-red-300" role="alert">{actionError}</p>}
           {hlcQuery.isSuccess && items.length === 0 && (
-            <p className="text-sm text-slate-400">No HLC records yet in this project.</p>
+            <p className="text-sm text-slate-400">No Hot Loop Checks yet in this project.</p>
           )}
           {items.map((h) => (
             <div className="rounded-md border border-slate-800 px-3 py-2 text-sm" key={h.id}>
@@ -256,7 +298,7 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
                 <span>
                   <span className="font-medium text-slate-100">{h.reference} — {h.title}</span>
                   <span className="block text-xs text-slate-500">
-                    {h.check_type ?? "no check type"} · sequence:{" "}
+                    {CHECK_TYPE_LABELS[h.check_type ?? ""] ?? h.check_type ?? "no check type"} · sequence:{" "}
                     {h.control_sequence_id ? (
                       <Link className="text-sky-400 hover:underline" href={`/projects/${projectId}/sequences`}>
                         {sequenceLabel(h.control_sequence_id)}
@@ -264,6 +306,11 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
                     ) : (
                       "—"
                     )}
+                  </span>
+                  <span className="block text-xs text-slate-500">
+                    Outcome: {OUTCOME_LABELS[h.outcome ?? "not_run"] ?? h.outcome ?? "not run"}
+                    {h.performed_by ? ` · performed by ${memberLabel(h.performed_by)}` : ""}
+                    {h.performed_at ? ` · ${h.performed_at.slice(0, 10)}` : ""}
                   </span>
                 </span>
                 <span className="flex items-center gap-2">
@@ -274,7 +321,7 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
                 </span>
               </div>
               {h.description && <p className="mt-1 text-slate-400">{h.description}</p>}
-              {h.result && <p className="mt-1 text-slate-300">Result: {h.result}</p>}
+              {h.result && <p className="mt-1 text-slate-300">Notes: {h.result}</p>}
               {(h.io_point_ids?.length ?? 0) > 0 && (
                 <p className="mt-1 text-xs text-slate-500">
                   IO points: {h.io_point_ids?.map(ioLabel).join(", ")}
@@ -282,7 +329,7 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
               )}
               <div className="mt-2 flex flex-wrap gap-2">
                 {canWrite && (
-                  <Button onClick={() => startEdit(h)} size="sm" type="button" variant="outline">Edit / update status &amp; result</Button>
+                  <Button onClick={() => startEdit(h)} size="sm" type="button" variant="outline">Edit / update status, outcome &amp; notes</Button>
                 )}
                 {canDelete &&
                   (confirmDeleteId === h.id ? (
@@ -308,7 +355,7 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
           )}
           {canWrite && (
             <form className="space-y-4 border-t border-slate-800 pt-4" onSubmit={onSubmit}>
-              <p className="font-medium text-slate-200">{editingId ? "Edit HLC record" : "Add an HLC record"}</p>
+              <p className="font-medium text-slate-200">{editingId ? "Edit Hot Loop Check" : "Add a Hot Loop Check"}</p>
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <label className="text-sm font-medium" htmlFor="hlc-reference">Reference</label>
@@ -327,9 +374,46 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
                     value={checkType}
                   >
                     {CHECK_TYPES.map((c) => (
-                      <option key={c} value={c}>{c}</option>
+                      <option key={c} value={c}>{CHECK_TYPE_LABELS[c] ?? c}</option>
                     ))}
                   </select>
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium" htmlFor="hlc-outcome">Outcome</label>
+                  <select
+                    className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100"
+                    id="hlc-outcome"
+                    onChange={(e) => setOutcome(e.target.value)}
+                    value={outcome}
+                  >
+                    {OUTCOMES.map((o) => (
+                      <option key={o} value={o}>{OUTCOME_LABELS[o] ?? o}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium" htmlFor="hlc-performed-by">Performed by (optional)</label>
+                  <select
+                    className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100"
+                    id="hlc-performed-by"
+                    onChange={(e) => setPerformedBy(e.target.value)}
+                    value={performedBy}
+                  >
+                    <option value="">— none —</option>
+                    {(membersQuery.data?.items ?? []).map((m) => (
+                      <option key={m.user_id} value={m.user_id}>
+                        {m.user ? `${m.user.full_name} (${m.user.email})` : m.user_id}
+                      </option>
+                    ))}
+                    {performedBy &&
+                      !(membersQuery.data?.items ?? []).some((m) => m.user_id === performedBy) && (
+                        <option value={performedBy}>{performedBy}</option>
+                      )}
+                  </select>
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium" htmlFor="hlc-performed-at">Performed at (optional)</label>
+                  <Input id="hlc-performed-at" onChange={(e) => setPerformedAt(e.target.value)} type="datetime-local" value={performedAt} />
                 </div>
                 <div className="space-y-2">
                   <label className="text-sm font-medium" htmlFor="hlc-sequence">Control sequence (optional)</label>
@@ -361,8 +445,8 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
                       </select>
                     </div>
                     <div className="space-y-2">
-                      <label className="text-sm font-medium" htmlFor="hlc-result">Result (optional)</label>
-                      <Input id="hlc-result" onChange={(e) => setResult(e.target.value)} placeholder="Outcome / notes of the check" value={result} />
+                      <label className="text-sm font-medium" htmlFor="hlc-result">Notes (optional)</label>
+                      <Input id="hlc-result" onChange={(e) => setResult(e.target.value)} placeholder="Outcome notes of the check" value={result} />
                     </div>
                   </>
                 )}
@@ -391,7 +475,7 @@ export default function HlcPage({ params }: { params: Promise<{ id: string }> })
               </div>
               {formError && <p className="text-sm text-red-300" role="alert">{formError}</p>}
               <div className="flex gap-2">
-                <Button disabled={busy} type="submit">{busy ? "Saving…" : editingId ? "Save changes" : "Add HLC record"}</Button>
+                <Button disabled={busy} type="submit">{busy ? "Saving…" : editingId ? "Save changes" : "Add Hot Loop Check"}</Button>
                 {editingId && (
                   <Button onClick={resetForm} type="button" variant="ghost">Cancel edit</Button>
                 )}

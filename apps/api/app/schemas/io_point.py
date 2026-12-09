@@ -53,5 +53,6 @@ class IoPointRead(BaseModel):
     unit: str | None = None
     description: str | None = None
     is_critical: bool = False
+    metadata: dict = Field(default_factory=dict, validation_alias="point_metadata")
     created_at: datetime
     updated_at: datetime

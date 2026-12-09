@@ -51,6 +51,17 @@ test("unauthenticated /ai and project AI sub-pages redirect to /login", async ({
   await expect(page).toHaveURL(/\/login$/);
 });
 
+test("unauthenticated Phase 4 project pages redirect to /login", async ({ page }) => {
+  await page.goto("/projects/some-project-id/tests");
+  await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/projects/some-project-id/hvac");
+  await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/projects/some-project-id/protocols");
+  await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/projects/some-project-id/reports");
+  await expect(page).toHaveURL(/\/login$/);
+});
+
 test("login with the API down shows an honest error, not a fake success", async ({ page }) => {
   await page.goto("/login");
   await page.getByLabel("Work email").fill("nobody@example.com");

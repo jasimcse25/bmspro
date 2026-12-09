@@ -6,16 +6,25 @@ UI primitives follow shadcn/ui conventions (hand-written, with `clsx` /
 Query 5; the project IO table uses TanStack Table 8; API payloads are validated
 with Zod 3.
 
-> **Phase 2 — real dashboard, documents and IO are live.** `/dashboard`
-> shows real counts from `GET /api/v1/dashboard/summary` plus recent
-> activity; `/projects/:id` manages buildings, systems, equipment and
-> controllers against the real API; `/documents` uploads/downloads/revises
-> real documents (SHA-256 duplicate detection); `/io-list` shows the real
-> paginated IO table with CSV import/export/validation (CSV only — XLSX is
-> not implemented). All lists use the pagination envelope
-> (`{items, page, page_size, total_items, total_pages}`) with prev/next
-> and page-size controls. No page renders demo data any more: when the API
-> cannot be reached, pages show an honest error instead.
+> **Phase 4 — FAT/SFAT/SAT, HVAC templates, offline BACnet/Modbus tools and
+> reports are live.** `/projects/:id/tests` manages test cases (FAT / SFAT /
+> SAT) with ordered steps, linked requirements and IO points, immutable
+> execution history and witness/approver sign-off; `/projects/:id/hvac`
+> manages HVAC profiles (schedule/setpoint/operating-mode, JSON settings)
+> plus the built-in AHU/FCU/VAV/chiller-plant/pump-set template library
+> (applying a template creates template-derived drafts until reviewed);
+> `/projects/:id/protocols` is the BACnet/Modbus offline tool (mappings
+> CRUD, CSV template/import/export/validation — no live device connection,
+> no device is scanned or contacted); `/projects/:id/reports` requests
+> project-summary / IO-list / test-summary reports (async, poll for
+> completion, download once completed). `/projects/:id/hlc` is now
+> **Hot Loop Check (HLC)** — a loop check with the control loop
+> energised/live, with outcome (pass/fail/partial/not run), tester and
+> date. `/ai` shows the gateway's configured default provider
+> (**Gemini**, confirmed by Md 2026-12-09) from the health response —
+> still honestly "not configured" with no key, and the default model is
+> unset. No page renders demo data: when the API cannot be reached,
+> pages show an honest error instead.
 >
 > **Token storage:** access + refresh tokens live in httpOnly cookies
 > (`bmspro_access` / `bmspro_refresh`) set by the Next.js API proxy
@@ -55,18 +64,25 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | Vitest (unit tests in `lib/__tests__/`) |
 | `npm run test:e2e` | Playwright smoke tests (`e2e/smoke.spec.ts`, no backend needed) |
-| `npm run test:e2e:live` | Playwright live flows (`E2E_LIVE_API=1`, needs a running backend with a fresh DB — `e2e/auth.spec.ts` register → dashboard, `e2e/phase2.spec.ts` project + entities + document + IO import → dashboard counts) |
+| `npm run test:e2e:live` | Playwright live flows (`E2E_LIVE_API=1`, needs a running backend with a fresh DB — `e2e/auth.spec.ts` register → dashboard, `e2e/phase2.spec.ts` project + entities + document + IO import → dashboard counts, `e2e/phase3.spec.ts` AI gateway + requirements + SDS/SOO + HLC, `e2e/phase4.spec.ts` HVAC template + FAT test + execution + sign-off + BACnet import + HLC + report) |
 
 ## Pages
 
 - `/` — landing / marketing: hero, SaaS vs Enterprise Private Cloud, features
-  (HVAC / BACnet / Modbus / FAT / SAT / SDS-SOO), stack, Phase 2 status
+  (HVAC / BACnet / Modbus / FAT / SAT / SDS-SOO), stack, Phase 4 status
 - `/login` — real sign-in + registration against the API through the proxy, with real error messages (429 gets a friendly "too many attempts" message)
 - `/dashboard` — real counts from `GET /api/v1/dashboard/summary` + recent activity + live API health check; honest error when the API is unreachable
-- `/projects` — live paginated projects + create-project form (owner/admin/engineer); `/projects/[id]` — detail + buildings/systems/equipment/controllers CRUD + paginated sortable/filterable IO table
+- `/projects` — live paginated projects + create-project form (owner/admin/engineer); `/projects/[id]` — detail + buildings/systems/equipment/controllers CRUD + paginated sortable/filterable IO table, with cards linking to requirements, sequences, Hot Loop Checks, test cases, HVAC, protocols and reports
 - `/io-list` — live paginated IO points for the active organisation + CSV import/export/validation (CSV only)
 - `/documents` — real document upload/list/download/revisions with duplicate detection; `/documents/[id]` — revision list, per-revision download, new revision, edit, delete
-- `/ai` — gateway status: OpenAI / Anthropic / Gemini / Local all "Not configured"
+- `/ai` — gateway status: provider health from `GET /api/v1/ai/health` (all four providers) plus the configured default provider (Gemini) and default model (unset) from the same response; sessions list + start/cancel; usage/cost (owner/admin)
+- `/projects/[id]/requirements` — requirements list with filters, verify/reject, extract-from-document, advisory review
+- `/projects/[id]/sequences` — SDS/SOO control sequences with versions, AI drafts (DRAFT) and human approval
+- `/projects/[id]/hlc` — Hot Loop Checks: full-loop / input / output / interlock / alarm checks linked to a sequence and IO points, with outcome, tester (organisation member), date and notes
+- `/projects/[id]/tests` — FAT/SFAT/SAT test cases (ordered steps editor, linked requirements + IO points), case detail with immutable execution history (cursor pagination), record-execution flow with per-step results, witness/approver sign-off
+- `/projects/[id]/hvac` — HVAC profiles CRUD (JSON settings editor) + built-in template library (AHU, FCU, VAV, chiller plant, pump set) with explicit-confirmation apply
+- `/projects/[id]/protocols` — BACnet/Modbus offline tools: mappings CRUD, CSV template download, CSV import with per-row error table, CSV export, JSON validation; states plainly that no live connection exists
+- `/projects/[id]/reports` — request project-summary / IO-list / test-summary reports, poll for completion, download once completed, delete
 - `/settings` — live organisation settings + member list, invites and role changes from the API (owner/admin manage members; invites are recorded only — no email is sent)
 
 ## API client
@@ -94,6 +110,13 @@ fallback data). All lists return the pagination envelope
 - `listDocuments()` / `getDocument()` / `uploadDocument()` / `uploadRevision()` / `updateDocument()` / `deleteDocument()` — documents (multipart upload, 25 MB, MIME allowlist; 409 `duplicate_document` carries `details.existing_document_id`)
 - `getIoPoints()` / `getIoPointsForProject()` / `createIoPoint()` — `GET /api/v1/io-points` and `/api/v1/projects/:id/io-points`
 - `importIoPoints()` / `exportIoPoints()` / `validateIoPoints()` / `getIoTemplateUrl()` — IO CSV import (CSV only), export and JSON validation
-- `getAiHealth()` — `GET /api/v1/ai/health`
+- `getAiHealth()` — `GET /api/v1/ai/health` (per-provider configured/not_configured, `default_provider`, `default_model`)
+- `listTestCases()` / `createTestCase()` / `getTestCase()` / `updateTestCase()` / `deleteTestCase()` — `GET|POST /api/v1/projects/:id/test-cases` (envelope pagination; create takes no `status`, PATCH takes no `test_type`/`reference` — the real backend rejects both with 400)
+- `listTestExecutions()` / `createTestExecution()` / `getTestExecution()` / `signOffTestExecution()` — executions (cursor pagination `{items, next_cursor}`; statuses `not_run`/`in_progress`/`passed`/`failed`/`blocked`/`skipped`; step results `pass`/`fail`/`skip`/`blocked`; sign-off role `witness`|`approver`)
+- `listHvacProfiles()` / `createHvacProfile()` / `getHvacProfile()` / `updateHvacProfile()` / `deleteHvacProfile()` — HVAC profiles (item routes are flat `/hvac-profiles/:id`); `listHvacTemplates()` / `applyHvacTemplate()` — template library + apply
+- `listBacnetMappings()` / `createBacnetMapping()` / … (and the same for Modbus) — mappings (item routes are flat `/bacnet-mappings/:id` / `/modbus-mappings/:id`); `importProtocolMappings()` / `getProtocolExportUrl()` / `validateProtocolMappings()` — CSV import/export/JSON validation
+- `listReports()` / `createReport()` / `getReport()` / `getReportDownloadUrl()` / `deleteReport()` — reports (create returns 202, status `pending`)
+
+`lib/phase4.ts` — pure helpers with Vitest coverage: HVAC template-apply payload, settings-JSON parsing, step-results building, BACnet/Modbus CSV templates + client-side row validation (columns mirror the backend: `io_point_id,device_instance,object_type,object_instance,object_name` / `io_point_id,device_address,register_type,register_address,data_type`).
 
 No secrets or real credentials are stored in this app.

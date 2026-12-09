@@ -26,6 +26,13 @@ SQLite (local dev/tests fallback) skips the Postgres-only RLS block;
 the migration still applies cleanly there. Verified against SQLite
 only — Postgres/RLS execution, Docker Compose and CI were NOT verified
 locally (no Postgres/Docker in this VM).
+
+CORRECTION 2026-12-09 (post-publication, pre-production): the four
+Boolean server defaults were originally `sa.text("0")`, which SQLite
+tolerates but PostgreSQL rejects (DatatypeMismatch: boolean column
+with integer default). Changed to `sa.text("false")` and verified
+against real PostgreSQL 16 (alembic 0001→0006). No production database
+exists yet, so no live database is affected by this edit.
 """
 import sqlalchemy as sa
 from alembic import op
@@ -148,8 +155,8 @@ def upgrade() -> None:
         sa.Column("output_summary", sa.Text(), nullable=True),
         sa.Column("result_json", sa.JSON(), nullable=True),
         sa.Column("document_id", sa.String(36), sa.ForeignKey("documents.id", ondelete="SET NULL"), nullable=True),
-        sa.Column("authorised_to_send_externally", sa.Boolean(), nullable=False, server_default=sa.text("0")),
-        sa.Column("fallback_used", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+        sa.Column("authorised_to_send_externally", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("fallback_used", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("prompt_template_version", sa.String(64), nullable=True),
         sa.Column("error_message", sa.Text(), nullable=True),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
@@ -208,7 +215,7 @@ def upgrade() -> None:
         sa.Column("category", sa.String(64), nullable=True),
         sa.Column("priority", sa.String(32), nullable=True),
         sa.Column("status", sa.String(32), nullable=False, server_default="draft"),
-        sa.Column("ai_extracted", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+        sa.Column("ai_extracted", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("ai_session_id", sa.String(36), sa.ForeignKey("ai_sessions.id", ondelete="SET NULL"), nullable=True),
         sa.Column("verified_by", sa.String(36), sa.ForeignKey("users.id", ondelete="SET NULL"), nullable=True),
         sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True),
@@ -241,7 +248,7 @@ def upgrade() -> None:
         sa.Column("content", sa.Text(), nullable=False),
         sa.Column("status", sa.String(32), nullable=False, server_default="draft"),
         sa.Column("source_document_id", sa.String(36), sa.ForeignKey("documents.id", ondelete="SET NULL"), nullable=True),
-        sa.Column("ai_generated", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+        sa.Column("ai_generated", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("ai_session_id", sa.String(36), sa.ForeignKey("ai_sessions.id", ondelete="SET NULL"), nullable=True),
         sa.Column("approved_by", sa.String(36), sa.ForeignKey("users.id", ondelete="SET NULL"), nullable=True),
         sa.Column("approved_at", sa.DateTime(timezone=True), nullable=True),

@@ -81,7 +81,10 @@ def test_create_session_no_provider_422_and_session_failed(client, user_a):
     session_id = r.json()["error"]["details"]["ai_session_id"]
     session = _session(client, tok, session_id)
     assert session["status"] == "failed"
-    assert "No AI provider is configured" in (session["error_message"] or "")
+    # Phase 4: the default provider is Gemini (Md, 2026-12-09), so the
+    # refusal now names Gemini rather than "no provider is configured".
+    assert "gemini" in (session["error_message"] or "").lower()
+    assert "not configured" in (session["error_message"] or "")
 
 
 def test_create_session_requires_auth(client):

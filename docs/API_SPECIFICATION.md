@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 2 backend — auth rate limits implemented (§33), pagination envelope live (§3), dashboard/documents/IO import-export implemented (§§9, 14, 15, 31); the rest of this spec is unchanged from Phase 1 |
-| **Version** | 0.3.0 (Phase 2 backend) |
+| **Status** | Phase 4 backend — HLC revised to Hot Loop Check (§18), testing/HVAC/protocols/reports implemented (§§19–21, 30), Gemini default provider (§28); the rest of this spec is unchanged from Phase 3 |
+| **Version** | 0.5.0 (Phase 4 backend) |
 | **API version** | `/api/v1/` |
 | **Backend** | FastAPI 0.115+, Pydantic 2.9+ (see `FINAL_ARCHITECTURE.md` §3) |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (stack, modules), `DATABASE_SCHEMA.md` (entities), `TENANT_SECURITY_DESIGN.md` (auth, RBAC, RLS), `AI_PROVIDER_ARCHITECTURE.md` (AI endpoints) |
@@ -548,14 +548,14 @@ Base: `/api/v1/projects/{project_id}/hlc`.
 | Endpoint | Method | Auth / Roles | Description |
 |---|---|---|---|
 | `…/hlc` | GET | JWT; any member | List. Filters: `status`, `check_type`, `control_sequence_id`, `search`. |
-| `…/hlc` | POST | JWT; `owner`, `admin`, `engineer` | Create. Body: `{reference, title, description?, check_type?, control_sequence_id?, io_point_ids?[]}`. `201`. |
+| `…/hlc` | POST | JWT; `owner`, `admin`, `engineer` | Create. Body: `{reference, title, description?, check_type?, control_sequence_id?, io_point_ids?[], outcome?, performed_by?, performed_at?}`. `201`. |
 | `…/hlc/{hlc_id}` | GET | JWT; any member | Get (includes linked `io_point_ids`). |
-| `…/hlc/{hlc_id}` | PATCH | JWT; `owner`, `admin`, `engineer`, `qa` | Update (`status`, `result`, `description`). `qa` may update `status`/`result`/`description` only. Replacing `io_point_ids` is allowed (replaces the link rows). |
+| `…/hlc/{hlc_id}` | PATCH | JWT; `owner`, `admin`, `engineer`, `qa` | Update (`status`, `result`, `description`, `outcome`, `performed_by`, `performed_at`). `qa` may update `status`/`result`/`description`/`outcome`/`performed_by`/`performed_at` only. Replacing `io_point_ids` is allowed (replaces the link rows). |
 | `…/hlc/{hlc_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
 
-**Schema:** `{id, organisation_id, project_id, control_sequence_id, reference, title, description, check_type, status, result, io_point_ids, created_at, updated_at, created_by}`.
+**Schema:** `{id, organisation_id, project_id, control_sequence_id, reference, title, description, check_type, status, result, outcome, performed_by, performed_at, io_point_ids, created_at, updated_at, created_by}`.
 
-**Phase 3 implementation notes (2026-12-09):** CRUD is implemented exactly per this section. HLC is a high-level check/logic record (see `DATABASE_SCHEMA.md` §7.3) — **the exact expansion of "HLC" is still unconfirmed by Md**; this endpoint set needs his confirmation. `status` uses the issue lifecycle (`open`, `in_progress`, `resolved`, `verified`, `closed`, `rejected`); `check_type` allowlist: `logic`, `interlock`, `alarm`, `energy`, `other`. Create/PATCH validate `control_sequence_id` (same project + org, else 404) and `io_point_ids` (same project + org, else 400); duplicate `reference` per project → 409.
+**Phase 4 revision (2026-12-09) — HLC = Hot Loop Check (CONFIRMED by Md):** a loop check performed with the control loop energised/live, verifying the full loop sensor/input → controller logic → actuator/output (including interlocks/alarms) for a control sequence, linked to its IO points, with a per-check outcome, tester, date, and notes. `outcome` values: `pass`, `fail`, `partial`, `not_run` (default `not_run`); `performed_by` is the tester (must be an existing user, else 400), `performed_at` the date the live check was performed; `result` remains the notes/outcome text. `check_type` allowlist: `full_loop`, `input`, `output`, `interlock`, `alarm`, `other` — the Phase 3 values `logic`/`energy` are dropped (400). The Phase 3 "high-level check/logic record" wording and the "unconfirmed" note are superseded (migration 0005, `DATABASE_SCHEMA.md` §7.3). `status` uses the issue lifecycle (`open`, `in_progress`, `resolved`, `verified`, `closed`, `rejected`). Create/PATCH validate `control_sequence_id` (same project + org, else 404) and `io_point_ids` (same project + org, else 400); duplicate `reference` per project → 409.
 
 ---
 
@@ -581,11 +581,14 @@ Base: `/api/v1/projects/{project_id}/test-cases/{test_case_id}/executions`.
 
 | Endpoint | Method | Auth / Roles | Description |
 |---|---|---|---|
-| `…/executions` | GET | JWT; any member | List executions (newest first). Cursor pagination. Filters: `status`. |
-| `…/executions` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Record an execution. Body: `{status, result_notes?, executed_at?, evidence_file? (multipart)}`. `201`. Executions are immutable — there is no PATCH. |
+| `…/executions` | GET | JWT; any member | List executions (newest first). Cursor pagination (`?cursor=<execution id>&limit=`, response `{items, next_cursor, limit}`). Filters: `status`. |
+| `…/executions` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Record an execution. Body: `{status, result_notes?, step_results?[], executed_at?}`. `201`. Executions are immutable — there is no PATCH or DELETE. |
 | `…/executions/{execution_id}` | GET | JWT; any member | Get one execution. |
+| `…/executions/{execution_id}/sign-off` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Sign off. Body: `{role: "witness"\|"approver"}`. Sets `witnessed_by`/`witnessed_at` or `approved_by`/`approved_at` to the current user — once only per role (second sign-off same role → 409), and only when the execution status is `passed` (else 422). |
 
-**Execution schema:** `{id, test_case_id, executed_by, status, result_notes, evidence_storage_key, executed_at, created_at, created_by}`.
+**Execution schema:** `{id, test_case_id, executed_by, status, result_notes, step_results, evidence_storage_key, executed_at, witnessed_by, witnessed_at, approved_by, approved_at, created_at, created_by}`.
+
+**Phase 4 additions to §19.2 (2026-12-09):** execution create accepts `step_results` (JSON list of `{step: int, result: pass|fail|skip|blocked, notes?}`) and the execution record carries it; the `sign-off` endpoint above is new; the test-case GET carries a `latest_execution` summary (`{id, status, executed_at, executed_by}`). **"Test plans" = the per-type grouping of test cases** (FAT/SFAT/SAT); there is no separate `test_plans` table or endpoint (see `DATABASE_SCHEMA.md` §8). Test-case `steps` entries are objects `{step, action, expected?}` (validated by the API). The executions list is the one list endpoint using cursor pagination rather than the §3 page envelope (its section states the style, per §3).
 
 ---
 
@@ -605,6 +608,19 @@ Base: `/api/v1/projects/{project_id}/hvac-profiles`.
 
 > HVAC profiles are engineering data (schedules, setpoints). They are not a live control path.
 
+**Phase 4 implementation (2026-12-09):** profile CRUD is implemented exactly per the table above. `settings` must be a JSON object (validated by the API).
+
+### 20.1 HVAC templates (Phase 4)
+
+Built-in template definitions in code (AHU, FCU, VAV, chiller plant, pump set) — there is no `hvac_templates` DB table. Applying a template is explicit only, never automatic.
+
+| Endpoint | Method | Auth / Roles | Description |
+|---|---|---|---|
+| `…/hvac-templates` | GET | JWT; any member | List built-in templates: `[{key, name, description, system_type, equipment: [...], io_points: [...], sequence_outline}]`. |
+| `…/hvac-templates/{key}/apply` | POST | JWT; `owner`, `admin`, `engineer` | Apply a template. Body: `{name_prefix?, building_id?, system_name?}`. Creates, in one transaction, a system + equipment + IO points + hvac_profiles + one control-sequence DRAFT (SDS). Returns `201 {system_id, equipment_ids, io_point_ids, profile_ids, control_sequence_id}`. A tag clash (e.g. re-applying with the same prefix) → 409 and nothing is created. Unknown template → 404; unknown `building_id` → 404. |
+
+`name_prefix` defaults to the template's default prefix (e.g. `AHU-01`); `{prefix}` in template names/tags is replaced by it. `system_name` defaults to `"<Template name> System"`. The SDS draft reference is `SEQ-<KEY>-01` (incremented on clash). Created rows are labelled template-derived (`template_key` in the system/equipment/IO-point `metadata` JSON; the sequence content carries a template header).
+
 ---
 
 ## 21. BACnet and Modbus (Offline Tools)
@@ -618,16 +634,27 @@ Base: `/api/v1/projects/{project_id}/bacnet-mappings`.
 | Endpoint | Method | Auth / Roles | Description |
 |---|---|---|---|
 | `…/bacnet-mappings` | GET | JWT; any member | List. Filters: `io_point_id`, `object_type`, `search` (object_name). |
-| `…/bacnet-mappings` | POST | JWT; `owner`, `admin`, `engineer` | Create one mapping. Body: `{io_point_id?, device_instance?, object_type?, object_instance?, object_name?}`. `201`. |
-| `…/bacnet-mappings/import` | POST | JWT; `owner`, `admin`, `engineer` | Import mappings from a file (multipart). Returns `{created, skipped, errors[]}`. (Phase 4.) |
-| `…/bacnet-mappings/export` | GET | JWT; any member | Export mappings as CSV. (Phase 4.) |
+| `…/bacnet-mappings` | POST | JWT; `owner`, `admin`, `engineer` | Create one mapping. Body: `{io_point_id?, device_instance?, object_type?, object_instance?, object_name?}`. Duplicate key in the project → 409; other validation errors → 400. `201`. |
+| `…/bacnet-mappings/import` | POST | JWT; `owner`, `admin`, `engineer` | Import mappings from a CSV file (multipart `file`). Returns `{created, skipped, errors[]}` (per-row errors, no whole-file failure). (Phase 4.) |
+| `…/bacnet-mappings/export` | GET | JWT; any member | Export mappings as CSV. Audited. (Phase 4.) |
+| `…/bacnet-mappings/validate` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Validate a JSON list of rows. Body: `{rows: [...]}`. Returns `{total_rows, rows_with_issues, issues: [{row, tag?, errors: [...]}]}`. (Phase 4.) |
 | `…/bacnet-mappings/{mapping_id}` | GET / PATCH / DELETE | JWT; as per §14 roles | Get / update / soft-delete one mapping. |
 
 **Schema:** `{id, organisation_id, project_id, io_point_id, device_instance, object_type, object_instance, object_name, source_file_storage_key, created_at, updated_at, created_by}`.
 
+**CSV columns:** `io_point_id, device_instance, object_type, object_instance, object_name`.
+
+**Validation rules (import + validate + single create/PATCH):** `device_instance` / `object_instance` integers ≥ 0; `object_type` in (`analog-input`, `analog-output`, `analog-value`, `binary-input`, `binary-output`, `binary-value`, `multi-state-input`, `multi-state-output`, `other`); duplicate (`device_instance`, `object_type`, `object_instance`) within the project (DB rows) and within the submitted file → error; a supplied `io_point_id` must resolve to an IO point in the same organisation + project. `row` in import/validate issues is the 1-based line number in the CSV file (header is row 1); for JSON `/validate` it is the 1-based index in the submitted list.
+
 ### 21.2 Modbus mappings
 
 Base: `/api/v1/projects/{project_id}/modbus-mappings`. Same shape as §21.1, with fields `{io_point_id, device_address, register_type, register_address, data_type, source_file_storage_key}`. `register_type` values: `coil`, `discrete_input`, `holding_register`, `input_register`. Import/export/validate are Phase 4.
+
+**CSV columns:** `io_point_id, device_address, register_type, register_address, data_type`.
+
+**Validation rules:** `device_address` 0–247; `register_type` in (`coil`, `discrete_input`, `holding_register`, `input_register`); `register_address` ≥ 0; `data_type` in (`uint16`, `int16`, `uint32`, `int32`, `float32`, `bool`); duplicate (`device_address`, `register_type`, `register_address`) within the project and within the file → error; `io_point_id` must resolve in the same organisation + project.
+
+**Phase 4 no-live-network evidence (2026-12-09):** no code path in this phase opens a live network connection to a device — verified by `tests/test_protocols.py::test_no_live_network_client_in_protocols`, which asserts (AST import scan) that the protocols modules import no socket/network client and no `bacpypes`/`pymodbus` library.
 
 ---
 
@@ -750,7 +777,7 @@ Base: `/api/v1/ai`. Full behaviour: `AI_PROVIDER_ARCHITECTURE.md`. All AI endpoi
 | `/api/v1/ai/review-requirements` | POST | JWT; `owner`, `admin`, `engineer` | Convenience endpoint for `review_engineering_requirements`: `{project_id, requirement_ids?[]}` → `202` with the completed session. Findings are advisory only and never change requirement status. Requires a configured provider (no local review in Phase 3) → 422 `provider_not_configured` otherwise. (Phase 3 — implemented.) |
 | `/api/v1/ai/explain-issue` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Convenience endpoint for `explain_engineering_issue`: `{project_id, issue_id? \| description}` → `202` with the completed session. **Phase 3: `issue_id` is a reference only — QA/QC issues are a Phase 5 entity, so there is no issue record to link to yet; `description` is required.** Requires a configured provider → 422 `provider_not_configured` otherwise. (Phase 3 — implemented.) |
 
-**Phase 3 implementation notes (2026-12-09):** the gateway, all four adapters (OpenAI, Anthropic, Gemini, local OpenAI-compatible), the sessions API and the three convenience endpoints are implemented and verified locally (SQLite only; no live provider call — no keys exist in this VM). The default provider/model is an open question from Md: all routing env vars default to empty, and with none configured the gateway reports `not_configured` and refuses AI work honestly. Per-org monthly AI call quota: default **1000 calls/month/org** (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), exceeded → 403 `entitlement_required`. The org AI consent flag (`organisations.ai_consent_external_providers`) is settable via `PATCH /organisations/{org_id}/ai-consent` (owner/admin). See `AI_PROVIDER_ARCHITECTURE.md` §17 for the routing table, fallback list, timeouts/retry and health-check numbers.
+**Phase 3 implementation notes (2026-12-09):** the gateway, all four adapters (OpenAI, Anthropic, Gemini, local OpenAI-compatible), the sessions API and the three convenience endpoints are implemented and verified locally (SQLite only; no live provider call — no keys exist in this VM). **Phase 4 (2026-12-09): the default provider is Gemini, decided by Md** (`AI_DEFAULT_PROVIDER=gemini` in `.env.example`, `ai_default_provider="gemini"` in `app/core/config.py`); `AI_DEFAULT_MODEL` stays empty so an unset model falls back to the Gemini adapter's built-in default model `gemini-2.0-flash` (see `app/ai/providers/gemini.py`) — no model version is hardcoded in config. The fallback list stays empty (no approved fallback yet). `GET /api/v1/ai/health` reports the default provider (`default_provider`) alongside each provider's `configured`/`not_configured` status; with no key it reports Gemini `not_configured` and refuses AI work honestly. Per-org monthly AI call quota: default **1000 calls/month/org** (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), exceeded → 403 `entitlement_required`. The org AI consent flag (`organisations.ai_consent_external_providers`) is settable via `PATCH /organisations/{org_id}/ai-consent` (owner/admin). See `AI_PROVIDER_ARCHITECTURE.md` §17 for the routing table, fallback list, timeouts/retry and health-check numbers.
 
 ### 28.1 Privacy / authorisation gate
 
@@ -804,6 +831,8 @@ Base: `/api/v1/projects/{project_id}/reports` and `/api/v1/reports` (organisatio
 | `/api/v1/reports` | GET | JWT; any member | List organisation-level reports (those with `project_id=null`). |
 
 **Report schema:** `{id, organisation_id, project_id, name, report_type, status, storage_key, parameters, generated_by, generated_at, created_at, updated_at, created_by}`.
+
+**Phase 4 implementation (2026-12-09):** report types `project_summary`, `io_list`, `test_summary`. **Deviation from §30's "Generation runs in Celery": no Celery worker runs in this VM, so reports are generated IN-PROCESS in the POST request** (status moves pending → processing → completed/failed inside the request; the client still polls `GET /{id}` and the 202 response contract is unchanged). Celery is a pinned dependency but no worker is started or claimed here — do not claim Celery execution. **Download format: CSV for all three types** (CSV for `io_list`/`test_summary`; CSV for `project_summary` too — one format). Download is audited. Files are stored under `org/<organisation_id>/reports/<report_id>.csv` in local storage (S3 replacement is a Phase 6 item). Organisation-level reports (`project_id=null`) are listed at `GET /api/v1/reports`; flat `GET /api/v1/reports/{report_id}` and `GET /api/v1/reports/{report_id}/download` also exist (Phase 4 addition, for org-level reports). A download before `completed` returns 409.
 
 ---
 

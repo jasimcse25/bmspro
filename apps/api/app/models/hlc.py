@@ -1,21 +1,33 @@
-"""HLC records (DATABASE_SCHEMA §7.3, Phase 3).
+"""HLC records (DATABASE_SCHEMA §7.3, Phase 3; revised Phase 4).
 
-"HLC" is a high-level check/logic record linked to a control sequence
-and to IO points (via the `hlc_io_points` link table). The exact
-expansion of "HLC" is STILL unconfirmed by Md — this module uses the
-schema's wording and nothing else; see IMPLEMENTATION_STATUS.md
-(Phase 3 handover note). If Md confirms a different meaning, the table
-is revised by migration, not by silent reinterpretation.
+**HLC = Hot Loop Check** (confirmed by Md 2026-12-09 — see
+DATABASE_SCHEMA §7.3 and IMPLEMENTATION_STATUS.md, Phase 4 notes).
+A Hot Loop Check is a loop check performed with the control loop
+energised/live, verifying the full loop sensor/input → controller
+logic → actuator/output (including interlocks/alarms) for a control
+sequence, linked to its IO points, with a per-check outcome, tester,
+date, and notes.
+
+Phase 3 built this table as a generic "high-level check/logic record".
+Phase 4 migration 0005 revises it to Hot Loop Check semantics: the
+`check_type` allowlist is now Hot Loop Check types (`full_loop`,
+`input`, `output`, `interlock`, `alarm`, `other` — the Phase 3 values
+`logic`/`energy` are dropped; no production data exists yet), and the
+new columns `outcome` (pass/fail/partial/not_run), `performed_by`
+(the tester) and `performed_at` (when the check was performed) record
+the result of the live check. `result` remains the notes/outcome text.
 """
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampedBase, _utcnow
 
 HLC_STATUSES = ("open", "in_progress", "resolved", "verified", "closed", "rejected")
-HLC_CHECK_TYPES = ("logic", "interlock", "alarm", "energy", "other")
+# Hot Loop Check types (Phase 4 revision of the Phase 3 allowlist).
+HLC_CHECK_TYPES = ("full_loop", "input", "output", "interlock", "alarm", "other")
+HLC_OUTCOMES = ("pass", "fail", "partial", "not_run")
 
 
 class HlcRecord(TimestampedBase):
@@ -25,6 +37,8 @@ class HlcRecord(TimestampedBase):
         Index("uq_hlc_project_reference", "project_id", "reference", unique=True,
               sqlite_where=text("deleted_at IS NULL"),
               postgresql_where=text("deleted_at IS NULL")),
+        CheckConstraint("outcome IN ('pass','fail','partial','not_run')",
+                        name="ck_hlc_outcome"),
     )
 
     organisation_id: Mapped[str] = mapped_column(
@@ -42,6 +56,12 @@ class HlcRecord(TimestampedBase):
     check_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="open", nullable=False)
     result: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Phase 4 (migration 0005): Hot Loop Check outcome + who/when.
+    outcome: Mapped[str] = mapped_column(String(16), default="not_run", nullable=False)
+    performed_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    performed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

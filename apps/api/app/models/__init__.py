@@ -7,11 +7,20 @@ from app.models.controller import Controller
 from app.models.document import Document, DocumentRevision
 from app.models.equipment import Equipment
 from app.models.hlc import HlcIoPoint, HlcRecord
+from app.models.hvac import HvacProfile
 from app.models.io_point import IoPoint
 from app.models.organisation import Organisation
 from app.models.project import Project
+from app.models.protocols import BacnetMapping, ModbusMapping
+from app.models.report import Report
 from app.models.requirement import Requirement
 from app.models.system import System
+from app.models.testing import (
+    TestCase,
+    TestCaseIoPoint,
+    TestCaseRequirement,
+    TestExecution,
+)
 from app.models.user import Membership, User
 
 __all__ = [
@@ -35,6 +44,14 @@ __all__ = [
     "ControlSequence",
     "HlcRecord",
     "HlcIoPoint",
+    "HvacProfile",
+    "BacnetMapping",
+    "ModbusMapping",
+    "Report",
+    "TestCase",
+    "TestExecution",
+    "TestCaseRequirement",
+    "TestCaseIoPoint",
     "AiSession",
     "AiUsageRecord",
 ]

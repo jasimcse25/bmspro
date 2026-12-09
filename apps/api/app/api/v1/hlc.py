@@ -1,15 +1,17 @@
-"""HLC records (API_SPECIFICATION §18, Phase 3).
+"""HLC records (API_SPECIFICATION §18, Phase 3; revised Phase 4).
 
-"HLC" is a high-level check/logic record linked to a control sequence
-and to IO points (via the `hlc_io_points` link table). The exact
-expansion of "HLC" is STILL unconfirmed by Md — this module uses the
-schema's wording and nothing else (see IMPLEMENTATION_STATUS.md,
-Phase 3 handover note).
+**HLC = Hot Loop Check** (confirmed by Md 2026-12-09): a loop check
+performed with the control loop energised/live, verifying the full
+loop sensor/input → controller logic → actuator/output (including
+interlocks/alarms) for a control sequence, linked to its IO points,
+with a per-check outcome, tester, date, and notes (see
+DATABASE_SCHEMA §7.3).
 
 Nested under /projects/{project_id}/hlc for collections; item routes
 are /hlc/{id}. Tenant-scoped like projects. Roles: create/update
-owner|admin|engineer (qa may PATCH status/result), delete owner|admin,
-read any member. Soft-delete. Lists use the Phase 2 pagination envelope.
+owner|admin|engineer (qa may PATCH status/result/outcome/performed
+fields), delete owner|admin, read any member. Soft-delete. Lists use
+the Phase 2 pagination envelope.
 """
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
@@ -23,6 +25,7 @@ from app.core.security import TenantContext, require_roles, resolve_tenant
 from app.models.control_sequence import ControlSequence
 from app.models.hlc import HlcIoPoint, HlcRecord
 from app.models.io_point import IoPoint
+from app.models.user import User
 from app.schemas.hlc import HlcCreate, HlcRead, HlcUpdate
 
 router = APIRouter(tags=["hlc"])
@@ -57,6 +60,12 @@ def _check_reference_unique(db: Session, project_id: str, reference: str) -> Non
     )
     if existing is not None:
         raise ApiError(409, "conflict", f"Reference '{reference}' already exists in this project")
+
+
+def _validate_performed_by(db: Session, performed_by: str | None) -> None:
+    """`performed_by` (the tester) must be an existing user when given."""
+    if performed_by and db.query(User).filter_by(id=performed_by).first() is None:
+        raise ApiError(400, "validation_error", f"User {performed_by} was not found")
 
 
 def _validate_links(db: Session, org_id: str, project_id: str,
@@ -99,11 +108,13 @@ def create_hlc(
     _check_reference_unique(db, project_id, payload.reference)
     _validate_links(db, ctx.organisation_id, project_id,
                     payload.control_sequence_id, payload.io_point_ids)
+    _validate_performed_by(db, payload.performed_by)
     record = HlcRecord(
         organisation_id=ctx.organisation_id, project_id=project_id, created_by=ctx.user.id,
         reference=payload.reference, title=payload.title, description=payload.description,
         check_type=payload.check_type, control_sequence_id=payload.control_sequence_id,
-        status="open",
+        status="open", outcome=payload.outcome,
+        performed_by=payload.performed_by, performed_at=payload.performed_at,
     )
     db.add(record)
     db.flush()
@@ -168,11 +179,15 @@ def update_hlc(
     record = _scoped_hlc(db, ctx.organisation_id, hlc_id)
     fields = payload.model_dump(exclude_unset=True)
     if ctx.role == "qa":
-        # qa may update status/result (and description) only.
-        disallowed = set(fields) - {"status", "result", "description"}
+        # qa may update status/result/outcome/performed fields (and
+        # description) only.
+        disallowed = set(fields) - {"status", "result", "description", "outcome",
+                                    "performed_by", "performed_at"}
         if disallowed:
             raise ApiError(403, "forbidden",
-                           f"Role 'qa' may only update status/result/description, not {sorted(disallowed)}")
+                           f"Role 'qa' may only update status/result/description/outcome/performed_by/performed_at, not {sorted(disallowed)}")
+    if "performed_by" in fields:
+        _validate_performed_by(db, fields["performed_by"])
     io_point_ids = fields.pop("io_point_ids", None)
     control_sequence_id = fields.get("control_sequence_id", record.control_sequence_id)
     if io_point_ids is not None or "control_sequence_id" in fields:

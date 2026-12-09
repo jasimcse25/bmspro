@@ -102,7 +102,7 @@ npm install
 npm run dev                   # http://localhost:3000
 ```
 
-## What is real vs demo (Phase 3 — read this first)
+## What is real vs demo (Phase 4 backend — read this first)
 
 - **Real:** FastAPI app with health endpoints, real JWT auth (register /
   login / logout / refresh with rotation / me / switch-organisation, bcrypt,
@@ -119,10 +119,17 @@ npm run dev                   # http://localhost:3000
   + cost estimates), AI sessions API (inline execution), document requirement
   extraction (provider mode + labelled local-parsing mode), requirements
   CRUD + verify/reject, control-sequence CRUD + versioning + AI drafting +
-  approve, HLC CRUD with IO-point links, per-org monthly AI quota
-  (1000/month/org) and org AI consent endpoint**, Alembic migrations 0001
-  + 0002 + 0003 + 0004 (refresh tokens, invitations, audit, RLS policies, Phase 2
-  entities/documents, Phase 3 AI/requirements/sequences/HLC), Next.js pages with real login, auth context,
+  approve, HLC (Hot Loop Check) CRUD with IO-point links and per-check
+  outcome/tester/date, per-org monthly AI quota
+  (1000/month/org) and org AI consent endpoint**, **FAT/SFAT/SAT test cases
+  + immutable executions with step results and witness/approver sign-off,
+  HVAC profiles + built-in templates (AHU, FCU, VAV, chiller plant, pump
+  set) that create a starter system/equipment/IO/profiles/SDS draft in one
+  transaction, BACnet/Modbus offline mapping CRUD + CSV import/export +
+  validation (no live network code), reports (project_summary, io_list,
+  test_summary) generated in-process with CSV download**, Alembic migrations 0001
+  + 0002 + 0003 + 0004 + 0005 (HLC Hot Loop Check revision) + 0006 (Phase 4
+  entities, RLS policies), Next.js pages with real login, auth context,
   protected routes, organisation switcher and live dashboard/project/
   document/IO/settings data, typed Zod API client with the pagination
   envelope, Vitest + Playwright smoke + live tests, CI workflow (incl. a
@@ -139,9 +146,13 @@ npm run dev                   # http://localhost:3000
 - **Not configured:** no AI provider credentials are set; `/api/v1/ai/health`
   honestly reports all providers as `not_configured` (with a configured
   local adapter it reports `local: configured`), and provider adapters
-  raise `NotConfiguredError` instead of making calls. No default provider
-  is hardcoded — the default provider/model is still an open question from
-  Md; all routing env vars default to empty.
+  raise `NotConfiguredError` instead of making calls. **Default AI provider
+  is Gemini, decided by Md 2026-12-09** (`AI_DEFAULT_PROVIDER=gemini`);
+  no key is set, so Gemini is reported `not_configured` until a
+  `GOOGLE_API_KEY` is provided. `AI_DEFAULT_MODEL` is empty — an unset
+  model falls back to the Gemini adapter's built-in default
+  `gemini-2.0-flash`; no model version is hardcoded in config. No approved
+  AI fallback list is configured yet.
 - **Token storage:** access + refresh tokens are stored in httpOnly cookies
   (`bmspro_access` / `bmspro_refresh`) set by the Next.js API proxy
   (`apps/web/app/api/proxy/[...path]/route.ts`); the browser never holds a

@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 2 backend — migration 0003 implemented (see §15.2); the rest of this schema is unchanged from Phase 0 except the Phase 2 notes in §§4.3–4.4, 5, 6.1–6.2 |
-| **Version** | 0.3.0 (Phase 2 backend) |
+| **Status** | Phase 4 backend — migrations 0005 (HLC Hot Loop Check) and 0006 (testing/HVAC/protocols/reports) implemented (see §§7.3, 8, 9.1–9.3, 11.3, 15.4–15.5); the rest of this schema is unchanged from Phase 3 |
+| **Version** | 0.5.0 (Phase 4 backend) |
 | **Database** | PostgreSQL 16 |
 | **ORM / Migrations** | SQLAlchemy 2.0, Alembic 1.13+ |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (product/stack), `TENANT_SECURITY_DESIGN.md` (RLS, RBAC), `API_SPECIFICATION.md` (how these tables are exposed) |
@@ -490,9 +490,18 @@ SDS (Sequence Description) / SOO (Sequence of Operation) records. One row per se
 
 ### 7.3 `hlc_records`
 
-HLC records. (Confirm the exact expansion of "HLC" at the Phase 0 gate — see `FINAL_ARCHITECTURE.md` §18, question 4. In this schema HLC is a high-level check/logic record linked to a control sequence and to IO points; if the gate revises the meaning, this table's columns are revised by migration before Phase 3, not by silent reinterpretation.)
+HLC records. **HLC = Hot Loop Check — CONFIRMED by Md 2026-12-09**
+(Phase 4; see §15.4). A Hot Loop Check is a loop check performed
+with the control loop energised/live, verifying the full loop
+sensor/input → controller logic → actuator/output (including
+interlocks/alarms) for a control sequence, linked to its IO points,
+with a per-check outcome, tester, date, and notes.
 
-**Phase 3 note:** the exact expansion of "HLC" is STILL unconfirmed by Md as of 2026-12-09. The table was implemented exactly as specified here (high-level check/logic record) in migration 0004; it needs Md's confirmation — see `IMPLEMENTATION_STATUS.md` (Phase 3 — backend).
+**Phase 3 note (superseded):** the exact expansion of "HLC" was
+unconfirmed by Md as of 2026-12-09, and the table was implemented as
+a generic "high-level check/logic record" in migration 0004. Md
+confirmed Hot Loop Check on 2026-12-09; migration 0005 revises the
+table to Hot Loop Check semantics (it does NOT rewrite 0004).
 
 | Column | Type | Constraints / Notes |
 |---|---|---|
@@ -503,9 +512,12 @@ HLC records. (Confirm the exact expansion of "HLC" at the Phase 0 gate — see `
 | `reference` | TEXT | `NOT NULL` — e.g. `HLC-001`. Unique per project. |
 | `title` | TEXT | `NOT NULL` |
 | `description` | TEXT | NULL |
-| `check_type` | TEXT | NULL — e.g. `logic`, `interlock`, `alarm`, `energy`, `other` |
+| `check_type` | TEXT | NULL — Hot Loop Check type: `full_loop`, `input`, `output`, `interlock`, `alarm`, `other` (Phase 4 allowlist; the Phase 3 values `logic`/`energy` are dropped) |
 | `status` | `issue_status` | `NOT NULL DEFAULT 'open'` — reuses the issue lifecycle |
-| `result` | TEXT | NULL — outcome / notes of the check |
+| `result` | TEXT | NULL — notes / outcome text of the check |
+| `outcome` | TEXT | `NOT NULL DEFAULT 'not_run'`, `CHECK (outcome IN ('pass','fail','partial','not_run'))` — the per-check result (Phase 4, migration 0005) |
+| `performed_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` — the tester who performed the live check (Phase 4, migration 0005) |
+| `performed_at` | TIMESTAMPTZ | NULL — when the live check was performed (Phase 4, migration 0005) |
 | `created_at` / `updated_at` / `created_by` | — | As §1.1 |
 | `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
 
@@ -523,6 +535,8 @@ HLC records. (Confirm the exact expansion of "HLC" at the Phase 0 gate — see `
 PK: `(hlc_record_id, io_point_id)`. No `organisation_id` on the link table — scoping is via the joined parents; queries must join through `hlc_records` and filter by its `organisation_id`.
 
 **Phase 3 implementation (migration 0004, 2026-12-09):** `hlc_records` and `hlc_io_points` created as specified; the partial unique index on `hlc_records` is declared in the SQLAlchemy model as well as in the migration.
+
+**Phase 4 revision (migration 0005, 2026-12-09):** Md confirmed HLC = Hot Loop Check. Migration 0005 adds `outcome` (`pass`/`fail`/`partial`/`not_run`, default `not_run`, CHECK), `performed_by` (FK users, SET NULL) and `performed_at` (TIMESTAMPTZ, NULL); the `check_type` allowlist becomes `full_loop`, `input`, `output`, `interlock`, `alarm`, `other` (API-enforced; the column stays free text, so no DDL is needed for the allowlist change). The Phase 3 "high-level check/logic record" wording is superseded — see §15.4.
 
 ---
 
@@ -553,6 +567,10 @@ One table for FAT, SFAT, and SAT, discriminated by `test_type`. A test case belo
 
 **Link tables:** `test_case_requirements (test_case_id, requirement_id)` and `test_case_io_points (test_case_id, io_point_id)` — both composite PKs, `ON DELETE CASCADE` on both sides, `created_at` only, no `organisation_id` (scoped via `test_cases`).
 
+**"Test plans" interpretation (Phase 4):** the roadmap/brief's "test plans" are the per-type grouping of test cases (FAT/SFAT/SAT) — there is **no separate `test_plans` table**. A test plan is the set of test cases of one `test_type` in a project, listed/filtered by `test_type`.
+
+**Phase 4 implementation (migration 0006, 2026-12-09):** table created as specified; the partial unique index is declared in the SQLAlchemy model as well as in the migration. `steps` entries are validated by the API as objects with an integer `step` and a non-empty `action`.
+
 ### 8.2 `test_executions`
 
 One row per run of a test case. Scoped transitively via `test_cases` (§1.3). Executions are **immutable history** — a failed run is not edited, a new execution is created.
@@ -564,13 +582,20 @@ One row per run of a test case. Scoped transitively via `test_cases` (§1.3). Ex
 | `executed_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
 | `status` | `test_execution_status` | `NOT NULL DEFAULT 'not_run'` |
 | `result_notes` | TEXT | NULL |
+| `step_results` | JSONB | `NOT NULL DEFAULT '[]'::jsonb` — per-step results `[{step, result: pass|fail|skip|blocked, notes?}]` (Phase 4 addition to API §19.2) |
 | `evidence_storage_key` | TEXT | NULL — object-storage key for evidence (photos/files); tenant-prefixed |
 | `executed_at` | TIMESTAMPTZ | NULL — when the test was actually run (may differ from `created_at`) |
+| `witnessed_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` — set once by sign-off with role `witness` (Phase 4) |
+| `witnessed_at` | TIMESTAMPTZ | NULL (Phase 4) |
+| `approved_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` — set once by sign-off with role `approver` (Phase 4) |
+| `approved_at` | TIMESTAMPTZ | NULL (Phase 4) |
 | `created_at` / `updated_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
 | `created_by` | UUID → `users(id)` | NULL, `ON DELETE SET NULL` |
 | `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **no** |
 
 **Indexes:** `idx_test_executions_case (test_case_id, executed_at DESC)`, `idx_test_executions_case_status (test_case_id, status)`.
+
+**Phase 4 implementation (migration 0006, 2026-12-09):** table created as specified, plus `step_results` and the four sign-off columns. Sign-off rules (API §19.2): only when status is `passed`, once per role (second sign-off same role → 409). Executions are immutable — no PATCH/DELETE endpoint exists.
 
 ---
 
@@ -595,6 +620,10 @@ These tables store **engineering data and offline artefacts**. None of them impl
 
 **Indexes:** `idx_hvac_org (organisation_id)`, `idx_hvac_project (project_id)`, `idx_hvac_system (system_id)`.
 
+**Phase 4 implementation (migration 0006, 2026-12-09):** table created as specified.
+
+**HVAC templates (Phase 4):** built-in template definitions live in code (`apps/api/app/hvac/templates.py`) — AHU, FCU, VAV, chiller plant, pump set — NOT in a `hvac_templates` DB table. Applying a template (`POST /hvac-templates/{key}/apply`, API §20) creates, in one transaction, a system + equipment + IO points + hvac_profiles + one control-sequence DRAFT (SDS); applying is explicit only, never automatic. Created rows are labelled template-derived (`template_key` in the system/equipment/IO-point `metadata` JSON; the sequence content carries a template header).
+
 ### 9.2 `bacnet_mappings`
 
 Offline BACnet object/point mapping (import/export/validation only in the MVP — no live BACnet traffic).
@@ -615,6 +644,8 @@ Offline BACnet object/point mapping (import/export/validation only in the MVP �
 
 **Indexes:** `idx_bacnet_org (organisation_id)`, `idx_bacnet_project (project_id)`, `idx_bacnet_io_point (io_point_id)`, `UNIQUE (project_id, device_instance, object_type, object_instance)` where all are NOT NULL and `deleted_at IS NULL`.
 
+**Phase 4 implementation (migration 0006, 2026-12-09):** table created as specified; the partial unique index is declared in the SQLAlchemy model as well as in the migration. Offline only — no live BACnet traffic (see API §21).
+
 ### 9.3 `modbus_mappings`
 
 Offline Modbus register mapping (import/export/validation only in the MVP — no live Modbus traffic).
@@ -634,6 +665,8 @@ Offline Modbus register mapping (import/export/validation only in the MVP — no
 | `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
 
 **Indexes:** `idx_modbus_org (organisation_id)`, `idx_modbus_project (project_id)`, `idx_modbus_io_point (io_point_id)`, `UNIQUE (project_id, device_address, register_type, register_address)` where all are NOT NULL and `deleted_at IS NULL`.
+
+**Phase 4 implementation (migration 0006, 2026-12-09):** table created as specified; the partial unique index is declared in the SQLAlchemy model as well as in the migration. Offline only — no live Modbus traffic (see API §21).
 
 ### 9.4 `siemens_items` (Phase 5 workspace)
 
@@ -809,6 +842,8 @@ A report is a generated artefact (metadata in Postgres, file in object storage).
 | `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
 
 **Indexes:** `idx_reports_org (organisation_id)`, `idx_reports_project (project_id)`, `idx_reports_org_type (organisation_id, report_type)`.
+
+**Phase 4 implementation (migration 0006, 2026-12-09):** table created as specified. Report types in Phase 4: `project_summary`, `io_list`, `test_summary`. Generation is in-process in the POST request (no Celery worker runs in this VM) — see API §30. Download returns a generated CSV file for all three types.
 
 ---
 
@@ -1048,6 +1083,66 @@ No org AI quota fields were added in 0004 — the quota is config-only
 the gateway by counting `ai_usage_records` in the current UTC month.
 `organisations.ai_consent_external_providers` already existed (Phase 1
 schema) and is exposed via the org settings API in Phase 3.
+
+### 15.4 Phase 4 (Step 0a) implementation — migration 0005 (`0005_phase4_hlc_hot_loop_check`, 2026-12-09)
+
+Migration 0005 is the HLC revision migration. It is linear (`0004` →
+`0005`, reversible `downgrade()` implemented) and verified against
+SQLite only — **RLS execution against Postgres 16 is NOT verified**
+(no Postgres in the dev VM; see `IMPLEMENTATION_STATUS.md`).
+
+Md confirmed on 2026-12-09 that **HLC = Hot Loop Check**. Migration
+0005 revises `hlc_records` in place (it does NOT rewrite 0004):
+
+| Change | Detail |
+|---|---|
+| `outcome` | New column, TEXT NOT NULL DEFAULT `'not_run'`, CHECK IN (`'pass'`,`'fail'`,`'partial'`,`'not_run'`) — the per-check result |
+| `performed_by` | New column, UUID → `users(id)`, SET NULL — the tester |
+| `performed_at` | New column, TIMESTAMPTZ NULL — when the live check was performed |
+| `check_type` allowlist | `full_loop`, `input`, `output`, `interlock`, `alarm`, `other` (API-enforced; the column stays free text, so no DDL is needed; the Phase 3 values `logic`/`energy` are dropped) |
+
+SQLite note: plain `op.add_column()` cannot add a column carrying a
+FK on SQLite (no ALTER for constraints), so 0005 uses batch mode
+(copy-and-move) on SQLite; Postgres uses plain `ALTER TABLE`. The
+CHECK is Postgres-only (SQLite cannot ADD a CHECK to an existing
+table); the SQLAlchemy model declares the CHECK too, so
+`create_all`-based tests enforce it on fresh tables.
+
+### 15.5 Phase 4 implementation — migration 0006 (`0006_phase4_testing_hvac_protocols_reports`, 2026-12-09)
+
+Migration 0006 is the Phase 4 entities migration. It is linear
+(`0005` → `0006`, reversible `downgrade()` implemented) and verified
+against SQLite only — **RLS execution against Postgres 16 is NOT
+verified** (no Postgres in the dev VM; see `IMPLEMENTATION_STATUS.md`).
+
+New tables (all UUID PKs, `created_at`/`updated_at`, `created_by`,
+`deleted_at` soft-delete unless noted):
+
+| Table | Purpose | Key columns |
+|---|---|---|
+| `test_cases` | FAT/SFAT/SAT cases, discriminated by `test_type` | `organisation_id`, `project_id`, `test_type`, `reference`, `title`, `steps` JSON, `status` |
+| `test_executions` | Immutable runs of a test case (no soft-delete) | `test_case_id` FK, `executed_by`, `status`, `step_results` JSON, `witnessed_by`/`witnessed_at`, `approved_by`/`approved_at` |
+| `test_case_requirements` | Link table test case ↔ requirement | composite PK, `ON DELETE CASCADE` both sides; no `organisation_id` (scoped via parent) |
+| `test_case_io_points` | Link table test case ↔ IO point | composite PK, `ON DELETE CASCADE` both sides; no `organisation_id` (scoped via parent) |
+| `hvac_profiles` | HVAC schedules/setpoints/operating modes | `organisation_id`, `project_id`, `system_id`, `equipment_id`, `name`, `profile_type`, `settings` JSON |
+| `bacnet_mappings` | Offline BACnet mappings | `organisation_id`, `project_id`, `io_point_id`, `device_instance`, `object_type`, `object_instance`, `object_name` |
+| `modbus_mappings` | Offline Modbus mappings | `organisation_id`, `project_id`, `io_point_id`, `device_address`, `register_type`, `register_address`, `data_type` |
+| `reports` | Generated report metadata | `organisation_id`, `project_id` (nullable), `name`, `report_type`, `status`, `storage_key`, `parameters` JSON, `generated_by`, `generated_at` |
+
+Partial unique indexes (deleted_at IS NULL), created in the migration
+AND declared in the SQLAlchemy models: `test_cases
+(project_id, test_type, reference)`, `bacnet_mappings
+(project_id, device_instance, object_type, object_instance)` where all
+key columns are NOT NULL, `modbus_mappings (project_id,
+device_address, register_type, register_address)` where all key
+columns are NOT NULL.
+
+RLS enabled in 0006 (Postgres only; the SQL is skipped on SQLite) on:
+`test_cases`, `hvac_profiles`, `bacnet_mappings`, `modbus_mappings`,
+`reports` (one tenant policy each, same shape as 0002) and
+`test_executions`, `test_case_requirements`, `test_case_io_points`
+(scoped transitively via a join to `test_cases`). `FORCE RLS` is
+deliberately NOT enabled, same reason as 0002–0005.
 
 ---
 

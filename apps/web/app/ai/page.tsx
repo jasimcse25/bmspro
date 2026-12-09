@@ -71,10 +71,15 @@ export default function AiPage() {
     queryKey: ["ai-providers"],
     retry: false,
   });
-  // Legacy fallback while the Phase 3 gateway endpoint is not live yet:
-  // the Phase 2 /ai/health endpoint reports configured / not_configured.
+  // The gateway health endpoint is fetched always (not only as a
+  // fallback): it reports every provider's configured/not_configured
+  // status AND the configured default provider (Phase 4: Gemini, per
+  // Md — reported by the server, never assumed here) and default
+  // model (unset in Phase 4). The page shows Gemini as "not
+  // configured" until a key exists; it never invents a configured
+  // state, a key, or a model the API does not report.
   const legacyHealthQuery = useQuery({
-    enabled: auth.isAuthenticated && providersQuery.isError,
+    enabled: auth.isAuthenticated,
     queryFn: getLegacyAiHealth,
     queryKey: ["ai-health"],
     retry: false,
@@ -234,6 +239,17 @@ export default function AiPage() {
   const sessions = sessionsQuery.data?.items ?? [];
   const usage = usageSummaryQuery.data ?? [];
   const totals = usageTotals(usage);
+  // Default provider/model — only what the gateway health response
+  // reports. `default_provider` is "gemini" in Phase 4 (Md, 2026-12-09);
+  // `default_model` is not reported, so the model shows as unset.
+  const defaultProvider = legacyHealthQuery.data?.default_provider ?? null;
+  const defaultModel = legacyHealthQuery.data?.default_model ?? null;
+  const defaultProviderInfo = defaultProvider
+    ? legacyHealthQuery.data?.providers?.[defaultProvider]
+    : undefined;
+  const defaultProviderConfigured = defaultProviderInfo
+    ? legacyProviderHealthy(defaultProviderInfo)
+    : false;
 
   return (
     <div>
@@ -248,6 +264,26 @@ export default function AiPage() {
       </div>
 
       <h2 className="mt-8 text-lg font-semibold text-slate-100">Providers</h2>
+      {legacyHealthQuery.isSuccess && (
+        <p className="mt-2 text-sm text-slate-300" data-testid="ai-default-provider">
+          Default provider:{" "}
+          <strong>
+            {defaultProvider
+              ? defaultProvider.charAt(0).toUpperCase() + defaultProvider.slice(1)
+              : "not set by the server"}
+          </strong>
+          {defaultProvider &&
+            (defaultProviderConfigured
+              ? " · configured"
+              : " · not configured — no API key, so no AI call is made")}
+          {" · "}Default model: <strong>{defaultModel ?? "not set"}</strong>
+          {defaultProvider && !defaultProviderConfigured && (
+            <span className="text-slate-400">
+              {" "}— the default provider is set, but it has no key configured yet.
+            </span>
+          )}
+        </p>
+      )}
       {providersQuery.isPending && legacyHealthQuery.isPending && (
         <p className="mt-2 text-sm text-slate-400">Checking provider health…</p>
       )}

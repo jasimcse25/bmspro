@@ -342,3 +342,30 @@ async def test_cancellation_marks_session_and_usage_cancelled(db, user_a, org):
     assert session.status == "cancelled"
     rows = _usage_rows(db, session.id)
     assert len(rows) == 1 and rows[0].status == "cancelled"
+
+
+# ------------------------------------------- Phase 4: Gemini default (Step 0b)
+def test_default_provider_is_gemini():
+    """Md, 2026-12-09: the default AI provider is Gemini (config
+    default only — no key). An unset model falls back to the Gemini
+    adapter's built-in default model, gemini-2.0-flash."""
+    settings = Settings()
+    assert settings.ai_default_provider == "gemini"
+    assert settings.ai_default_model == ""
+    assert GeminiProvider().model == "gemini-2.0-flash"
+
+
+def test_health_reports_gemini_default_and_not_configured_without_key():
+    """With no key, the gateway honestly reports Gemini as the default
+    and `not_configured` — no provider call is made."""
+    health = AiOrchestrationService().get_health()
+    assert health["default_provider"] == "gemini"
+    assert health["status"] == "no_providers_configured"
+    assert health["providers"]["gemini"]["status"] == "not_configured"
+    assert health["providers"]["gemini"]["model"] == "gemini-2.0-flash"
+
+
+def test_route_defaults_to_gemini_and_refuses_without_key():
+    service = AiOrchestrationService()
+    with pytest.raises(NotConfiguredError, match="gemini.*is not configured"):
+        service.route("generate_text")

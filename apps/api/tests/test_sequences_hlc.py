@@ -165,6 +165,8 @@ def test_hlc_crud_with_io_links(client, user_a):
     assert r.status_code == 201, r.text
     hlc = r.json()
     assert hlc["status"] == "open"
+    assert hlc["outcome"] == "not_run"  # Hot Loop Check outcome defaults to not_run
+    assert hlc["performed_by"] is None and hlc["performed_at"] is None
     assert hlc["io_point_ids"] == [point["id"]]
     # Get includes the linked IO points.
     got = client.get(f"/api/v1/hlc/{hlc['id']}", headers=auth_headers(tok)).json()
@@ -173,11 +175,18 @@ def test_hlc_crud_with_io_links(client, user_a):
     point2 = _create_io_point(client, tok, project["id"], tag="T-02")
     r = client.patch(f"/api/v1/hlc/{hlc['id']}",
                      json={"status": "in_progress", "result": "Interlock verified on site.",
+                           "outcome": "pass", "performed_by": user_a["user"]["id"],
+                           "performed_at": "2026-12-09T10:00:00Z",
                            "io_point_ids": [point["id"], point2["id"]]},
                      headers=auth_headers(tok))
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "in_progress"
     assert r.json()["result"] == "Interlock verified on site."
+    assert r.json()["outcome"] == "pass"
+    assert r.json()["performed_by"] == user_a["user"]["id"]
+    # SQLite stores naive datetimes, so the response has no "Z" suffix;
+    # the date/time value itself must match.
+    assert r.json()["performed_at"].startswith("2026-12-09T10:00:00")
     assert sorted(r.json()["io_point_ids"]) == sorted([point["id"], point2["id"]])
     # Filters.
     listing = client.get(f"/api/v1/projects/{project['id']}/hlc?check_type=interlock",
@@ -231,3 +240,46 @@ def test_sequences_and_hlc_cross_org_404(client, user_a, user_b):
         assert client.get(url, headers=auth_headers(tok_b)).status_code == 404
     assert client.patch(f"/api/v1/control-sequences/{seq['id']}",
                         json={"title": "x"}, headers=auth_headers(tok_b)).status_code == 404
+
+
+# ------------------------------------------- Phase 4: Hot Loop Check revision
+def test_hlc_hot_loop_check_revision(client, user_a):
+    """Phase 4 (Step 0a): HLC = Hot Loop Check. New check_type allowlist
+    (full_loop/input/output/interlock/alarm/other — Phase 3 values
+    logic/energy are rejected), outcome + performed_by/performed_at."""
+    tok = user_a["access_token"]
+    project = make_project(client, tok)
+    # Full-loop check with a pass outcome, tester and date.
+    r = client.post(f"/api/v1/projects/{project['id']}/hlc",
+                    json={"reference": "HLC-001", "title": "AHU-01 hot loop check",
+                          "check_type": "full_loop", "outcome": "pass",
+                          "performed_by": user_a["user"]["id"],
+                          "performed_at": "2026-12-09T10:00:00Z"},
+                    headers=auth_headers(tok))
+    assert r.status_code == 201, r.text
+    hlc = r.json()
+    assert hlc["check_type"] == "full_loop"
+    assert hlc["outcome"] == "pass"
+    assert hlc["performed_by"] == user_a["user"]["id"]
+    assert hlc["performed_at"].startswith("2026-12-09T10:00:00")
+    # Phase 3 check_type values are no longer accepted.
+    for old_type in ("logic", "energy"):
+        r = client.post(f"/api/v1/projects/{project['id']}/hlc",
+                        json={"reference": f"HLC-{old_type}", "title": "Old type",
+                              "check_type": old_type},
+                        headers=auth_headers(tok))
+        assert r.status_code == 400, (old_type, r.text)
+    # Invalid outcome is rejected; unknown tester is rejected.
+    r = client.post(f"/api/v1/projects/{project['id']}/hlc",
+                    json={"reference": "HLC-002", "title": "Bad outcome", "outcome": "ok"},
+                    headers=auth_headers(tok))
+    assert r.status_code == 400
+    r = client.post(f"/api/v1/projects/{project['id']}/hlc",
+                    json={"reference": "HLC-002", "title": "Bad tester",
+                          "performed_by": "00000000-0000-0000-0000-000000000000"},
+                    headers=auth_headers(tok))
+    assert r.status_code == 400
+    # Outcome can be updated to partial/fail via PATCH.
+    r = client.patch(f"/api/v1/hlc/{hlc['id']}", json={"outcome": "partial"},
+                     headers=auth_headers(tok))
+    assert r.status_code == 200 and r.json()["outcome"] == "partial"

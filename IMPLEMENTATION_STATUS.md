@@ -1,8 +1,8 @@
 # IMPLEMENTATION_STATUS.md — BMS Engineering Pro AI
 
 **Last updated:** 2026-12-09
-**Current phase:** Phase 3 — COMPLETE (coordinator-verified, 2026-12-09)
-**Phase 4:** NOT STARTED.
+**Current phase:** Phase 4 — COMPLETE (coordinator-verified, 2026-12-09)
+**Phase 5:** NOT STARTED.
 
 ## Phase 0 gate — APPROVED by Md on 2026-12-09
 
@@ -11,11 +11,17 @@ and Md approved starting Phase 1 on 2026-12-09 (per the parent handoff for
 this phase of work). Gate decision recorded and implemented in Phase 1:
 **Q1 — auth provider: in-house JWT** (no identity provider), implemented
 with bcrypt passwords, 15-minute access tokens and rotating refresh tokens
-(see `docs/TENANT_SECURITY_DESIGN.md` §5.3). The other gate open questions
-in `FINAL_ARCHITECTURE.md` §18 (S3 provider, AI default provider/model and
-fallback list, exact meaning of "HLC", billing provider, Enterprise
-data-residency regions/hosters) remain open/deferred as recorded there —
-no answers to those questions are claimed in this document.
+(see `docs/TENANT_SECURITY_DESIGN.md` §5.3). Two further gate questions
+were answered by Md on 2026-12-09 and applied in Phase 4 (Step 0):
+**Q3 — AI default provider: Gemini** (no key provided; default model
+stays unset and falls back to the Gemini adapter's built-in
+`gemini-2.0-flash`; fallback list still empty/open) and **Q4 — "HLC" =
+Hot Loop Check** (revised by migration 0005 — see Phase 4 section).
+The remaining gate open questions in `FINAL_ARCHITECTURE.md` §18 (S3
+provider, AI default model + fallback list, billing provider,
+Enterprise data-residency regions/hosters) remain open/deferred as
+recorded there — no answers to those questions are claimed in this
+document.
 
 ## Phase 0 — complete
 
@@ -1249,11 +1255,240 @@ Nothing was pushed to GitHub by the workers; pushing is the parent's job.
    (403 for workflow files) — it must be added via the GitHub web UI.
    No CI step change was needed in Phase 3.
 
-## Phase 4 — NOT STARTED
+## Phase 4 — COMPLETE (coordinator reconciliation, 2026-12-09)
 
-Planned: FAT/SFAT, SAT, HVAC templates, BACnet/Modbus offline tools
-(`docs/IMPLEMENTATION_ROADMAP.md` §6). Phase 4 starts only after the
-Phase 3 review passes. Nothing in Phase 4 has been built.
+Md approved Phase 4 on 2026-12-09 and answered the two open Phase 3
+questions in the same message: **HLC = Hot Loop Check** and **default AI
+provider = Gemini**. Both were applied FIRST (Step 0 below), then the
+roadmap §6 scope (FAT/SFAT, SAT, HVAC templates, BACnet/Modbus offline
+tools, reports). Backend and frontend were built by two workers and
+reconciled here. Phase 4 is complete against roadmap §6 except for the
+two recorded deviations (reports in-process, not Celery; no evidence
+upload). Nothing was pushed to GitHub by the workers; pushing is the
+parent's job.
+
+### Step 0 — Md's two answers (applied first)
+
+- **HLC = Hot Loop Check (confirmed by Md 2026-12-09).** New migration
+  **0005** revises `hlc_records` in place (migration 0004 untouched):
+  adds `outcome` (`pass`/`fail`/`partial`/`not_run`, default `not_run`),
+  `performed_by` (FK users, SET NULL), `performed_at` (TIMESTAMPTZ);
+  `result` stays the notes text. `check_type` allowlist is now Hot Loop
+  Check types (`full_loop`, `input`, `output`, `interlock`, `alarm`,
+  `other`); Phase 3 `logic`/`energy` dropped (no production data exists,
+  so nothing is lost). A Hot Loop Check is a loop check performed with
+  the control loop energised/live, verifying the full loop sensor/input
+  → controller logic → actuator/output, including interlocks/alarms, for
+  a control sequence, linked to its IO points. Docs updated:
+  `DATABASE_SCHEMA.md` §7.3 + §15.4, `API_SPECIFICATION.md` §18. The
+  "exact meaning of HLC is awaiting confirmation" note is removed
+  everywhere (backend, frontend, docs). **HLC is CONFIRMED.**
+- **Default AI provider = Gemini (confirmed by Md 2026-12-09).** Config
+  only, NO key: `ai_default_provider="gemini"` in
+  `app/core/config.py`, `AI_DEFAULT_PROVIDER=gemini` in `.env.example`.
+  **No model hardcoded** — `AI_DEFAULT_MODEL` stays empty, so an unset
+  model falls back to the Gemini adapter's built-in default
+  **`gemini-2.0-flash`** (`app/ai/providers/gemini.py`). Fallback list
+  stays empty (no approved fallback). `GET /api/v1/ai/health` now also
+  returns `default_provider`. With no key the gateway still honestly
+  reports Gemini `not_configured` and refuses AI work (422
+  `provider_not_configured`). Docs updated:
+  `AI_PROVIDER_ARCHITECTURE.md` §5.2 + §17/§17.1,
+  `API_SPECIFICATION.md` §28. **Default-provider question: CLOSED
+  (Gemini).** Default model + fallback list still open.
+
+### Correction to an earlier phase — migration 0004 edited post-publication
+
+A real-PostgreSQL migration check on 2026-12-09 found that migration
+**0004 FAILED on PostgreSQL 16**: `psycopg.errors.DatatypeMismatch:
+column "authorised_to_send_externally" is of type boolean but default
+expression is of type integer`. Cause: 0004 used
+`server_default=sa.text("0")` on four Boolean columns
+(`ai_sessions.authorised_to_send_externally`,
+`ai_sessions.fallback_used`, `requirements.ai_extracted`,
+`control_sequences.ai_generated`) — SQLite tolerates `0` for booleans,
+PostgreSQL does not. The four defaults were changed to
+`sa.text("false")` in 0004, with a "CORRECTION 2026-12-09" paragraph in
+the migration's docstring recording the edit and its reason. Editing
+0004 is acceptable here because no production database exists yet (the
+migration is published on GitHub but had never successfully run on
+Postgres anywhere) — this is an explicit, recorded correction, not
+silent history rewriting. All migrations 0001–0006 and all models were
+grepped for the same `sa.text("0")`/`sa.text("1")` boolean-default
+pattern: the four occurrences were the only ones (0005/0006 had none;
+0002 already used the correct `sa.false()`); all other server defaults
+were audited as Postgres-valid. After the fix, `alembic upgrade head`
+runs cleanly on real PostgreSQL 16 (see coordinator verification
+below).
+
+### Backend (Phase 4)
+
+- **Testing** (`app/models/testing.py`, `app/schemas/testing.py`,
+  `app/api/v1/testing.py`): `test_cases` (discriminated by `test_type`
+  fat/sfat/sat; SFAT = Site Factory Acceptance Test) + immutable
+  `test_executions` + link tables `test_case_requirements`,
+  `test_case_io_points`. Endpoints per API §19, plus the brief's
+  extensions (recorded in §19.2): execution create accepts
+  `step_results` (`[{step, result: pass|fail|skip|blocked, notes?}]`);
+  `POST .../executions/{id}/sign-off` with `{role:
+  "witness"|"approver"}` sets `witnessed_by`/`witnessed_at` or
+  `approved_by`/`approved_at` to the current user — once per role
+  (second → 409), only when the execution status is `passed` (else
+  422). Test-case GET includes a `latest_execution` summary.
+  Executions are immutable: no PATCH/DELETE route (both verified 405).
+  Executions list uses cursor pagination per §19.2 (the one list
+  endpoint not using the §3 page envelope). "Test plans" = the per-type
+  grouping of test cases; NO separate `test_plans` table (recorded in
+  `DATABASE_SCHEMA.md` §8).
+- **HVAC** (`app/models/hvac.py`, `app/hvac/templates.py`,
+  `app/api/v1/hvac.py`): `hvac_profiles` CRUD per API §20
+  (`profile_type`: schedule/setpoint/operating_mode/other; `settings`
+  JSON validated by the API). Templates are built-in code definitions
+  (AHU, FCU, VAV, chiller plant, pump set) — NO `hvac_templates` DB
+  table (recorded in `DATABASE_SCHEMA.md` §9.1). `GET
+  /projects/{id}/hvac-templates` lists them; `POST
+  .../hvac-templates/{key}/apply` creates, in ONE transaction, a system
+  + equipment + IO points + hvac_profiles + one control-sequence SDS
+  DRAFT, and returns their ids. Applying is explicit only, never
+  automatic; created items are labelled template-derived (`template_key`
+  in metadata JSON). A tag clash → 409 and NOTHING is created
+  (transactional, tested). Small additive change: `IoPointRead` now
+  exposes `metadata`, matching `SystemRead`/`EquipmentRead`.
+- **BACnet/Modbus offline tools** (`app/models/protocols.py`,
+  `app/core/protocol_validation.py`, `app/api/v1/protocols.py`):
+  `bacnet_mappings` + `modbus_mappings` CRUD per API §21, CSV import
+  (multipart, `{created, skipped, errors[]}`), CSV export (GET), and
+  `POST .../validate` (JSON `{rows}` →
+  `{total_rows, rows_with_issues, issues}`) for BOTH protocols.
+  Validation: BACnet device/object instances ≥ 0, object_type allowlist
+  (9 values incl. `other`), duplicate (device_instance, object_type,
+  object_instance) → error; Modbus device_address 0–247, register_type
+  allowlist, register_address ≥ 0, data_type allowlist (6 values),
+  duplicate (device_address, register_type, register_address) → error.
+  **No live network code anywhere**: no `socket`/`bacpypes`/`pymodbus`
+  imports in the protocols modules, verified by an AST import-scan test
+  (`test_no_live_network_client_in_protocols`).
+- **Reports** (`app/models/report.py`, `app/api/v1/reports.py`):
+  `reports` table + endpoints per API §30. Types `project_summary`,
+  `io_list`, `test_summary`; lifecycle pending → processing →
+  completed/failed; download returns a generated **CSV** for all three
+  types; download is audited. Flat `GET /api/v1/reports/{id}` and
+  `/download` routes added for org-level reports.
+- **Migration 0006**: `test_cases`, `test_executions`,
+  `test_case_requirements`, `test_case_io_points`, `hvac_profiles`,
+  `bacnet_mappings`, `modbus_mappings`, `reports` — all
+  organisation-scoped, RLS policies in the Postgres-only block,
+  reversible, partial unique indexes declared in models too. Audit
+  logging for all Phase 4 flows. Isolation tests extended to every new
+  resource type.
+- Version bumped to 0.5.0, schema 0006; 148 routes registered.
+
+### Frontend (Phase 4)
+
+- `/projects/[id]/tests`: test cases grouped by type (FAT / SFAT / SAT)
+  with filters, create/edit form (ordered steps editor with
+  add/remove/move, linked requirements + IO points), case detail with
+  execution history (cursor pagination, "Load more", filter by status),
+  "record execution" flow (status, per-step results editor matching the
+  case's steps, notes, executed_at), witness/approver sign-off buttons
+  on passed executions (409 → "already signed off", 422 → "only a
+  passed execution can be signed off"). Executions are immutable — no
+  edit UI. Execution statuses are `passed`/`failed` (not `pass`/`fail`);
+  step results remain `pass`/`fail`/`skip`/`blocked`.
+- `/projects/[id]/hvac`: hvac_profiles CRUD (settings JSON editor with
+  validation) + template library (AHU, FCU, VAV, chiller plant, pump
+  set); apply is an explicit button with a confirmation step and labels
+  the created items as template-derived drafts until reviewed.
+- `/projects/[id]/protocols`: BACnet and Modbus tabs; mappings CRUD, CSV
+  template download (client-generated), file import with per-row error
+  table, CSV export download, "Validate" action. States near the top:
+  "Offline tools only — no live BACnet/Modbus connection. No device is
+  scanned or contacted." Frontend grep confirms no `dgram`/`WebSocket`/
+  `BACnetClient`/`ModbusClient`/socket usage in `app/`/`lib/`/
+  `components/`; the page only calls the API via the proxy.
+- `/projects/[id]/reports`: request form (name, report_type,
+  parameters JSON), list with status badges, polls every 3s while any
+  report is pending/processing, download button once completed, delete
+  with confirm.
+- Step 0 UI: HLC page is now "Hot Loop Check (HLC)" everywhere with the
+  energised/live loop explainer; check types
+  `full_loop`/`input`/`output`/`interlock`/`alarm`/`other`; outcome /
+  performed-by (organisation-member select — `performed_by` is a user
+  id, validated by the backend) / performed-at / notes shown. `/ai`
+  shows "Default provider: Gemini · not configured — no API key, so no
+  AI call is made · Default model: not set". Project-detail nav gained
+  Tests, HVAC, Protocols, Reports cards; sidebar subtitle updated to
+  "Phase 4 · FAT/SFAT/SAT, HVAC, offline protocols & reports".
+- `lib/phase4.ts` (template-apply payload, settings JSON, step-results,
+  protocol CSV helpers, HLC constants), `lib/api.ts` extended (Phase 4
+  endpoints, HLC + AI-health schemas, cursor-page helper). No page
+  renders demo data as real.
+
+### Roadmap §6 exit criteria — consolidated
+
+| Criterion | Result |
+|---|---|
+| A user can create FAT/SAT test cases, record executions (pass/fail/blocked), attach evidence, and see the execution history — with no execution editable after the fact | **MET except evidence.** Cases + executions + step results + sign-off implemented and live-tested; no PATCH/DELETE route for executions (405 verified). **Evidence upload is NOT implemented** (see gaps): the model has `evidence_storage_key` but no endpoint accepts an evidence file. |
+| BACnet/Modbus mappings can be imported from a file, validated, and exported; invalid rows are reported per row | **MET** — CSV import/export/validate for both protocols, per-row errors; live spec covers BACnet import (valid + invalid rows) and validate. Modbus import/validate uses the same code path but was not exercised live (API-tested only). |
+| No code path in this phase opens a live network connection to a device (verified by review + a test that asserts no socket/network client is constructed for BACnet/Modbus in the MVP path) | **MET** — backend AST import-scan test passes; frontend grep clean; protocol pages state "offline only". |
+| Reports generate asynchronously and download correctly, scoped to the organisation | **PARTIAL — DEVIATION.** Reports generate and download correctly, org-scoped, audited — but **IN-PROCESS, not as async Celery jobs** (no Celery worker runs in this VM). Recorded honestly in API §30, the model docstring, and here. A real Celery worker is a deployment/Phase 6 item. Download link asserted visible in the live spec, not click-asserted. |
+| Isolation suite extended to all new resource types and green | **MET locally on SQLite** — backend pytest 143 passed incl. cross-org 404 tests for every new resource type. RLS *execution* on Postgres: the RLS SQL now executes on real Postgres 16 (migration check), but RLS *enforcement* (non-superuser) is still NOT verified — see gaps. |
+
+### Coordinator's independent verification (2026-12-09, this VM)
+
+| Command | Result |
+|---|---|
+| `apps/api: .venv/bin/python -m pytest -q` (SQLite, per `tests/conftest.py`) | PASS — **143 passed**, 1 warning (was 117; +26 Phase 4 tests) |
+| `apps/api: alembic upgrade head / downgrade -1 / upgrade head` on a fresh SQLite DB | PASS — 0001→0006, head `0006`, reversible |
+| `apps/api: alembic upgrade head / downgrade -1 / upgrade head` on **real PostgreSQL 16.16** (fresh scratch DB `bmspro_p4coord`, dropped afterwards; `bmspro_dev` untouched) | PASS — 0001→0006 clean (this is the run that proves the 0004 boolean-default fix), head `0006`, 29 tables; `information_schema` confirms `ai_sessions.authorised_to_send_externally` is `boolean` with `column_default = false`; downgrade → 0005, upgrade → 0006 |
+| `apps/web: npx tsc --noEmit` | PASS — exit 0 |
+| `apps/web: npm run lint` | PASS — no warnings/errors |
+| `apps/web: npm test` | PASS — 7 files, **75/75** (was 57/57; +18 phase4 tests) |
+| `apps/web: npm run build` | PASS — 19 routes (was 15; + tests, hvac, protocols, reports) |
+| `apps/web: npx playwright test` (backend stopped) | PASS — **8 passed, 4 skipped** (live specs correctly skip without `E2E_LIVE_API=1`) |
+| `apps/web: E2E_LIVE_API=1 npx playwright test e2e/phase4.spec.ts` (fresh SQLite, uvicorn :8000, production build) | PASS — **1/1**: AHU template apply → FAT case → execution with step results → witness + approver sign-off → BACnet import valid+invalid rows → HLC Hot Loop Check with outcome + member tester + notes → report request + completed + Download |
+| `apps/web: E2E_LIVE_API=1 npx playwright test e2e/auth.spec.ts e2e/phase2.spec.ts e2e/phase3.spec.ts` | PASS — **3/3** (no Phase 1–3 regression) |
+| Secret grep (repo-wide, excl. `.venv`/`node_modules`/`.next`) | PASS — clean; no key committed |
+
+### Remaining gaps / carry-overs (recorded, not hidden)
+
+1. **PostgreSQL 16 is now installed on this VM and migrations 0001–0006
+   ARE verified against it** (see verification table) — this replaces
+   the Phase 0–3 "no Postgres in this VM" note for migrations. Still NOT
+   verified on Postgres: **RLS enforcement** (all Postgres checks ran as
+   the `postgres` superuser, which bypasses RLS; needs a non-superuser
+   smoke run with the `bmspro` DB user's password, which is not recorded
+   in the repo) and **pytest against Postgres** (the suite is SQLite-only
+   by design in `tests/conftest.py`). Docker Compose run and CI run are
+   still unverified (no Docker in this VM).
+2. **Evidence upload for test executions: NOT implemented** (API + UI).
+   The Phase 0 spec lists multipart `evidence_file?` on execution
+   create; the model has `evidence_storage_key` but no endpoint accepts
+   a file. Needs a follow-up (multipart execution create or a separate
+   evidence-upload endpoint) or a recorded spec deviation.
+3. **Reports generate in-process, not via Celery** (see exit criteria).
+4. Modbus import/validate not exercised live (same code path as BACnet,
+   API-tested only); report download link not click-asserted live.
+5. `FORCE RLS` not enabled (Phase 6); no password reset; rate limiter
+   per-process only; XLSX IO import missing; binary PDF/DOCX text
+   extraction not implemented (Phase 2–3 carry-overs).
+6. `.github/workflows/ci.yml` still cannot be pushed via the GitHub API
+   (403 for workflow files) — it must be added via the GitHub web UI.
+   No CI step change was needed in Phase 4.
+7. **Permissions side effect (2026-12-09):** running the Postgres checks
+   as OS user `postgres` required temporarily relaxing permissions under
+   `apps/api`; they were restored from a snapshot, except the **setgid
+   bit (02000) on pre-existing directories**, which this overlay
+   filesystem silently strips on copy-up and cannot be re-applied from
+   inside the mount. Functional impact is nil (rwx bits/ownership
+   exact; only new-file group inheritance changes), but the bit may need
+   restoring from outside this overlay mount if it matters.
+
+## Phase 5 — NOT STARTED
+
+Planned: Siemens/Desigo workspaces, graphics mapping, alarms, trends,
+QA/QC, handover (`docs/IMPLEMENTATION_ROADMAP.md` §7). Phase 5 starts
+only after the Phase 4 review passes. Nothing in Phase 5 has been built.
 
 ## Published to GitHub — Phase 2 (2026-12-09)
 

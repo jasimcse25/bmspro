@@ -2,9 +2,9 @@
 
 The only caller of adapters. For one AI task, in order:
 1. entitlement / quota check (403 `entitlement_required` if exceeded)
-2. routing — task-based, config-driven (§5); no provider is hardcoded
-   as the default (see `app/core/config.py`); an unconfigured gateway
-   raises `NotConfiguredError` and refuses the work honestly
+2. routing — task-based, config-driven (§5); the default provider is
+   Gemini (Md, 2026-12-09 — see `app/core/config.py`); an unconfigured
+   gateway raises `NotConfiguredError` and refuses the work honestly
 3. privacy gate (§7) — external provider + no org consent + no
    per-request authorisation → 422 `ai_authorisation_required` and
    NO provider call is made
@@ -68,8 +68,9 @@ TASK_METHODS = {
 }
 
 # task_type -> (provider env-setting attr, model env-setting attr).
-# The "default" entries are the AI_DEFAULT_* settings; all default to ""
-# (unset) — there is no hardcoded default provider in code.
+# The "default" entries are the AI_DEFAULT_* settings; the default
+# provider is Gemini (Md, 2026-12-09), the default model is unset and
+# falls back to the provider adapter's own default model.
 TASK_ROUTE_ATTRS = {
     "generate_text": ("ai_default_provider", "ai_default_model"),
     "generate_structured_output": ("ai_structured_provider", "ai_structured_model"),
@@ -117,13 +118,16 @@ class AiOrchestrationService:
 
     def get_health(self) -> dict:
         """Honest config-only status: configured / not_configured per
-        provider. No provider call is made here."""
+        provider, plus the configured default provider. No provider
+        call is made here."""
         providers = {
             name: {"status": "configured" if p.configured else "not_configured", "model": p.model}
             for name, p in self.providers.items()
         }
         any_configured = any(p.configured for p in self.providers.values())
-        return {"status": "ok" if any_configured else "no_providers_configured", "providers": providers}
+        return {"status": "ok" if any_configured else "no_providers_configured",
+                "default_provider": self.settings.ai_default_provider or None,
+                "providers": providers}
 
     # ------------------------------------------------------------- routing
     def _fallback_list(self) -> list[str]:

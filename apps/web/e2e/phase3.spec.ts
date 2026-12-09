@@ -120,7 +120,10 @@ test("phase 3: AI gateway, requirements, SDS/SOO draft, HLC", async ({ page }) =
     "AHU start/stop and supply air temperature control at 21 degrees C with frost protection.",
   );
   await page.getByRole("button", { name: "Generate AI draft" }).click();
-  await expect(page.locator('p[role="alert"]')).toContainText("No AI provider is configured");
+  // Phase 4: Gemini is the configured default provider (Md), so the
+  // gateway routes to it and refuses with its name — still 422, still
+  // no provider call, still no faked draft.
+  await expect(page.locator('p[role="alert"]')).toContainText("provider 'gemini' is not configured");
 
   await page.locator("#seq-content").fill(
     "Start the AHU on schedule. Maintain supply air temperature at 21 degrees C. Stop the AHU on frost protection.",
@@ -134,20 +137,25 @@ test("phase 3: AI gateway, requirements, SDS/SOO draft, HLC", async ({ page }) =
   await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByText("approved", { exact: true }).first()).toBeVisible({ timeout: 10_000 });
 
-  // HLC: create a record linked to the draft sequence, then set a result.
+  // HLC: create a Hot Loop Check linked to the draft sequence, then set
+  // an outcome and notes. (Phase 4: HLC = Hot Loop Check, confirmed by
+  // Md — the "awaiting confirmation" note is gone.)
   await page.goto(`/projects/${projectId}/hlc`);
-  await expect(page.getByRole("heading", { name: "HLC records" })).toBeVisible();
-  await expect(page.getByText("exact meaning of “HLC” is awaiting confirmation")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Hot Loop Check (HLC)" })).toBeVisible();
+  await expect(page.getByText("control loop energised/live")).toBeVisible();
   await page.getByLabel("Reference").fill("HLC-001");
   await page.getByLabel("Title").fill("E2E AHU interlock check");
   await page.getByLabel("Control sequence (optional)").selectOption({ label: "SEQ-AHU-01 — E2E AHU sequence (v1)" });
-  await page.getByRole("button", { name: "Add HLC record" }).click();
+  await page.getByRole("button", { name: "Add Hot Loop Check" }).click();
   await expect(page.getByText("HLC-001", { exact: false }).first()).toBeVisible();
-  await page.getByRole("button", { name: "Edit / update status & result" }).first().click();
+  await expect(page.getByText("Outcome: not run")).toBeVisible();
+  await page.getByRole("button", { name: "Edit / update status, outcome & notes" }).first().click();
   await page.locator("#hlc-status").selectOption("resolved");
+  await page.locator("#hlc-outcome").selectOption("pass");
   await page.locator("#hlc-result").fill("Pass — interlock holds on frost trip.");
   await page.getByRole("button", { name: "Save changes" }).click();
-  await expect(page.getByText("Result: Pass — interlock holds on frost trip.")).toBeVisible();
+  await expect(page.getByText("Notes: Pass — interlock holds on frost trip.")).toBeVisible();
+  await expect(page.getByText("Outcome: pass")).toBeVisible();
 
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page).toHaveURL(/\/login$/);
