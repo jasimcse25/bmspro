@@ -7,14 +7,17 @@ from app.api.v1 import (
     audit,
     auth,
     buildings,
+    control_sequences,
     controllers,
     dashboard,
     documents,
     equipment,
     health,
+    hlc,
     io_points,
     organisations,
     projects,
+    requirements,
     systems,
     users,
 )
@@ -23,7 +26,7 @@ from app.core.errors import install_error_handlers
 
 settings = get_settings()
 
-app = FastAPI(title=settings.app_name, version="0.3.0", description="BMS Engineering Pro AI API (Phase 2 — backend)")
+app = FastAPI(title=settings.app_name, version="0.4.0", description="BMS Engineering Pro AI API (Phase 3 — backend)")
 
 install_error_handlers(app)
 
@@ -44,6 +47,9 @@ app.include_router(equipment.router, prefix="/api/v1")
 app.include_router(controllers.router, prefix="/api/v1")
 app.include_router(io_points.router, prefix="/api/v1")
 app.include_router(documents.router, prefix="/api/v1")
+app.include_router(requirements.router, prefix="/api/v1")
+app.include_router(control_sequences.router, prefix="/api/v1")
+app.include_router(hlc.router, prefix="/api/v1")
 app.include_router(dashboard.router, prefix="/api/v1")
 app.include_router(audit.router, prefix="/api/v1")
 app.include_router(auth.router, prefix="/api/v1")
@@ -58,4 +64,4 @@ def root():
 
 @app.get("/api/v1/version")
 def version():
-    return {"api_version": "v1", "app_version": "0.3.0", "schema_version": "0003"}
+    return {"api_version": "v1", "app_version": "0.4.0", "schema_version": "0004"}

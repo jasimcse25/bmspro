@@ -40,7 +40,7 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "test:e2e": "playwright test",
-    "test:e2e:live": "E2E_LIVE_API=1 playwright test e2e/auth.spec.ts e2e/phase2.spec.ts"
+    "test:e2e:live": "E2E_LIVE_API=1 playwright test e2e/auth.spec.ts e2e/phase2.spec.ts e2e/phase3.spec.ts"
   },
   "version": "0.1.0"
 }

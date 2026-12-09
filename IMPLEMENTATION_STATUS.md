@@ -1,8 +1,8 @@
 # IMPLEMENTATION_STATUS.md — BMS Engineering Pro AI
 
 **Last updated:** 2026-12-09
-**Current phase:** Phase 2 — COMPLETE (coordinator-verified, 2026-12-09)
-**Phase 3:** NOT STARTED.
+**Current phase:** Phase 3 — COMPLETE (coordinator-verified, 2026-12-09)
+**Phase 4:** NOT STARTED.
 
 ## Phase 0 gate — APPROVED by Md on 2026-12-09
 
@@ -796,11 +796,464 @@ workers and reconciled here. Phase 2 is complete against roadmap §4.
    (403 for workflow files) — it must be added via the GitHub web UI.
    No CI step change was needed in Phase 2.
 
-## Phase 3 — NOT STARTED
+## Phase 3 — backend (implemented 2026-12-09, NOT pushed to GitHub)
 
-Planned: AI Gateway, document/requirement extraction, SDS/SOO, HLC
-(`docs/IMPLEMENTATION_ROADMAP.md` §5). Phase 3 starts only after the
-Phase 2 review passes. Nothing in Phase 3 has been built.
+Backend half only. The frontend half is a sibling workstream — its
+section belongs to the frontend worker, not this one. Phase 3 as a whole
+is NOT marked complete — the coordinator finishes it.
+
+Scope: AI Gateway (`docs/AI_PROVIDER_ARCHITECTURE.md`), document
+requirement extraction, SDS/SOO, HLC (`docs/IMPLEMENTATION_ROADMAP.md`
+§5). No live provider call has been made and no provider keys exist in
+this VM — all provider-path verification uses labelled fakes/mocks in
+tests and a local stub endpoint in the live smoke (see below).
+
+### What was built in Phase 3 (backend)
+
+**AI gateway — `apps/api/app/ai/`**
+
+- `IAiProvider` completed: all six async methods (`check_health`,
+  `generate_text`, `generate_structured_output`, `analyse_document`,
+  `review_engineering_requirements`, `explain_engineering_issue`) in
+  `base.py`. Two recorded deviations from the architecture doc's sketch:
+  IDs are canonical UUID strings (codebase stores all ids as
+  `String(36)`), and `AiRequest` required fields come first (the doc
+  lists optional fields before required ones — invalid Python for a
+  dataclass).
+- Orchestration `AiOrchestrationService` (`gateway.py`): task-based
+  routing from env config, privacy gate, quota, retry (transient only,
+  max 3, exponential backoff + jitter), gateway timeout, cancellation,
+  error taxonomy, usage + cost tracking for EVERY provider attempt
+  (success / failed / fallback / cancelled), health checks with
+  consecutive-success debouncing. Order per call: quota → route (config
+  only) → gate → call. Gate runs after routing (it depends on the routed
+  provider) but always before any provider call.
+- Adapters (`providers/`, real HTTP via httpx 0.28.1 — no new
+  dependency): OpenAI (chat completions + JSON-schema response format,
+  health `GET /v1/models`), Anthropic (Messages API, health = minimal
+  1-token call — Anthropic has no list-models endpoint), Gemini
+  (`generateContent` + `response_mime_type: application/json`, health
+  `GET /v1beta/models`), local OpenAI-compatible (`{base_url}/v1/chat/completions`,
+  base URL from config only, never client-supplied — that is the
+  allowlist). All raise `NotConfiguredError` before any HTTP call when
+  unconfigured; `check_health` never raises.
+- Structured-output validation via Pydantic (`schemas.py`,
+  `extra="forbid"`); one repair attempt if `ai_allow_repair_attempt`
+  (default true); invalid output → session `failed`, nothing invalid
+  stored. Prompt templates versioned (`prompts.py`: `extraction/v1`,
+  `review/v1`, `explain/v1`, `sequence-draft/v1`).
+- Price table (`pricing.py`, USD per 1M tokens; env JSON override
+  `AI_PRICE_TABLE_JSON`; unknown provider/model → NULL cost, never
+  fabricated; local = 0.0).
+- Deterministic local extraction (`local_extraction.py`): headings +
+  numbered/bulleted/`REQ-nnn` items → text / source section / category /
+  confidence; `MAX_INPUT_CHARS=120_000`, `MAX_REQUIREMENTS=500`. Labelled
+  "local extraction, no AI provider" — never presented as AI output.
+  Binary content (printable ratio < 0.85) → no extractable text.
+
+**Sessions API — `apps/api/app/api/v1/ai.py` (+ `ai_common.py`)**
+
+- `GET /ai/health` (config-only view of all four providers),
+  `GET /ai/providers` (configured providers only — see the deviation
+  below), `GET /ai/providers/{provider}/health` (owner/admin),
+  `GET/POST /ai/sessions` (202, **inline execution — no Celery in
+  Phase 3**; the response carries the session's final status
+  `completed`/`failed`/`cancelled`, not only `"running"`),
+  `GET /ai/sessions/{id}`, `POST /ai/sessions/{id}/cancel` (409 if
+  terminal), `GET /ai/sessions/{id}/usage` (owner/admin),
+  `POST /ai/analyse-document`, `POST /ai/review-requirements`,
+  `POST /ai/explain-issue`. All org-scoped, audit-logged (`ai_call`),
+  every result labelled `ai_generated` / `unverified` / disclaimer
+  "AI-generated engineering assistance. Verify before use. Do not deploy
+  to live equipment."
+- Error mapping: pre-call refusals (privacy gate 422
+  `ai_authorisation_required`, quota 403 `entitlement_required`,
+  not-configured 422 `provider_not_configured`) are error responses with
+  `details.ai_session_id` and the session already `failed`; a failure
+  during/after a provider call returns 202 with the session `failed`.
+
+**Extraction + requirements — `app/ai/tasks.py`, `app/api/v1/requirements.py`**
+
+- `POST /ai/analyse-document` and `POST /projects/{id}/requirements/extract`
+  on a Phase 2 document: provider mode stores requirements with
+  `ai_extracted=true`; no-provider mode uses local parsing and stores
+  `ai_extracted=false`, `ai_generated=false`,
+  `extraction_mode: "local"`. References auto-assigned sequentially
+  (`REQ-001`, `REQ-002`, …). Binary docs (PDF/DOCX — no text parser in
+  Phase 3) → 422 `no_extractable_text`. Requirements are `draft` and
+  unverified until human review.
+- Requirements CRUD + review under `/projects/{id}/requirements`:
+  list/get/create/patch/soft-delete, `verify` and `reject` (qa/owner/
+  admin; both record `verified_by`/`verified_at`). Review findings from
+  `review_engineering_requirements` are advisory only and never change
+  requirement status.
+
+**SDS/SOO — `app/api/v1/control_sequences.py`**
+
+- `control_sequences` CRUD + versioning under
+  `/projects/{id}/control-sequences` (the Phase 0 name `/sequences` is
+  not used): PATCH only for `draft`/`in_review` (approved/superseded/
+  archived → 409); explicit `POST /control-sequences/{id}/new-version`
+  (201; copies content, version = max+1, status `draft`);
+  `POST /control-sequences/{id}/approve` (records `approved_by`/
+  `approved_at`; supersedes other approved versions of the same
+  reference). `UNIQUE (project, reference, version)` per
+  `DATABASE_SCHEMA.md` §7.2; `document_status` lifecycle
+  draft→in_review→approved→superseded.
+- AI drafting via the gateway (`POST /projects/{id}/control-sequences/draft`,
+  202): `ai_generated=true`, DRAFT/unverified until human approve;
+  duplicate reference → 409 before any provider call. **No local
+  drafting fallback** — without a configured provider it refuses
+  honestly (422 `provider_not_configured`) and creates nothing.
+
+**HLC — `app/api/v1/hlc.py`**
+
+- Implemented exactly per `DATABASE_SCHEMA.md` §7.3 and
+  `API_SPECIFICATION.md` §18 as a high-level check/logic record linked
+  to `control_sequence` + IO points (`hlc_io_points` link table). CRUD
+  under `/projects/{id}/hlc` with status/result updates; create/PATCH
+  validate `control_sequence_id` (same project+org → 404) and
+  `io_point_ids` (same project+org → 400); `status` uses the issue
+  lifecycle; `check_type` allowlist
+  (`logic`/`interlock`/`alarm`/`energy`/`other`).
+
+**Migration 0004 — `alembic/versions/0004_phase3_ai_requirements_sequences_hlc.py`**
+
+- Creates `ai_sessions`, `ai_usage_records`, `requirements`,
+  `control_sequences`, `hlc_records`, `hlc_io_points` (in that order —
+  `ai_sessions` first, because requirements/control_sequences FK to it).
+  Partial unique indexes (`deleted_at IS NULL`) in the migration AND in
+  the SQLAlchemy models (so `create_all`-based tests enforce them too).
+  RLS enabled + one policy per table in the Postgres-only block
+  (`hlc_io_points` transitive via parent). Reversible
+  (`downgrade -1` + `upgrade head` verified on fresh SQLite).
+  No org AI quota fields added — the quota is config-only (see below).
+
+**Entitlement / consent**
+
+- Per-org monthly AI call quota from config: default **1000 calls/
+  month/org** (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), enforced in the gateway
+  by counting `ai_usage_records` in the current UTC month; exceeded →
+  403 `entitlement_required`, session failed, no provider call.
+- Org AI consent flag: `PATCH /organisations/{org_id}/ai-consent`
+  (owner/admin; audit action `entitlement_change`) sets
+  `organisations.ai_consent_external_providers` (column already existed).
+
+**Config — `app/core/config.py`, `.env.example`**
+
+- AI routing settings, all defaulting to empty (no hardcoded default
+  provider): `AI_DEFAULT_PROVIDER`/`AI_DEFAULT_MODEL`, per-task
+  `AI_ANALYSE_*` / `AI_STRUCTURED_*` / `AI_REVIEW_*` / `AI_EXPLAIN_*`,
+  `AI_FALLBACK_PROVIDERS`, `AI_MONTHLY_CALL_QUOTA_PER_ORG=1000`,
+  `AI_GATEWAY_TIMEOUT_SECONDS=60`, `AI_DOCUMENT_TIMEOUT_SECONDS=180`,
+  `AI_HEALTH_TIMEOUT_SECONDS=10`, `AI_MAX_ATTEMPTS=3`,
+  `AI_RETRY_BASE_SECONDS=1.0`, `AI_HEALTH_CHECK_INTERVAL_SECONDS=300`,
+  `AI_HEALTH_CONSECUTIVE_SUCCESSES_REQUIRED=2`,
+  `AI_ALLOW_REPAIR_ATTEMPT=true`, `AI_PRICE_TABLE_JSON`,
+  `LOCAL_AI_API_KEY`. No new dependencies.
+
+### Phase 3 backend — exit criteria (roadmap §5, backend half)
+
+| # | Criterion (backend half) | Result |
+|---|---|---|
+| 1 | AI Gateway: `IAiProvider` all six methods, orchestration, routing, privacy gate, validation, retry, cancellation, error taxonomy, usage+cost, health checks | ✅ Done, tested (21 gateway tests) |
+| 2 | Adapters: OpenAI, Anthropic, Gemini, local — real code, `not_configured` without credentials | ✅ Done; no live calls (no keys in VM) |
+| 3 | Sessions API per API_SPEC §28 (all 9 endpoints) | ✅ Done (see deviations below) |
+| 4 | Extraction: provider + labelled local modes, requirements stored draft/unverified, `ai_session_id` linked | ✅ Done, tested (15 extraction tests) |
+| 5 | Requirements CRUD + verify/reject | ✅ Done |
+| 6 | SDS/SOO CRUD + versioning + AI draft + approve | ✅ Done, tested (8 sequences/HLC tests) |
+| 7 | HLC CRUD per DATABASE_SCHEMA §7.3 / API_SPEC §18 | ✅ Done |
+| 8 | Alembic 0004, RLS, reversible | ✅ Done, verified on fresh SQLite (Postgres execution NOT verified — no Postgres in VM) |
+| 9 | Quota 1000/month/org, 403 on exceed; org consent endpoint | ✅ Done |
+| 10 | Tests: routing/fallback/validation, privacy gate spy, extraction+review, versioning+approval, HLC CRUD, tenant isolation, no-credentials, usage rows, no credential leakage | ✅ Done (see verification) |
+| 11 | Docs updated (DATABASE_SCHEMA, API_SPEC, AI_PROVIDER_ARCHITECTURE, TENANT_SECURITY_DESIGN, README, this file) | ✅ Done |
+
+### Phase 3 backend — known deviations / gaps (recorded, not hidden)
+
+1. **HLC expansion still unconfirmed — needs Md's confirmation.**
+   The exact expansion of "HLC" is STILL unconfirmed by Md. The schema's
+   "high-level check/logic record" wording is used in code comments and
+   docs, and no different expansion was invented. Do not block other work
+   on it.
+2. **Default provider/model is an open question from Md.** No provider is
+   hardcoded as the default in code; all routing env vars default to
+   empty. With none configured, the gateway reports `not_configured` and
+   refuses AI work honestly (`GET /ai/health` shows all four
+   `not_configured`; `GET /ai/providers` returns `[]`).
+3. **Sessions run inline (no Celery) in Phase 3.** `POST /ai/sessions`
+   returns 202 with the session's final status, not only `"running"`.
+   Clients still poll `GET /ai/sessions/{id}`. Long tasks will need a
+   queue in a later phase.
+4. **`GET /ai/providers` lists configured providers only.** An
+   unconfigured provider is not listed at all (per
+   `AI_PROVIDER_ARCHITECTURE.md` §12); `GET /ai/health` is the endpoint
+   that reports `not_configured` rows. (Frontend note: with nothing
+   configured this endpoint returns an empty array `[]` — that is the
+   contract, not a bug.)
+5. **`GET /ai/sessions/{id}/usage` returns the pagination envelope**
+   (`{items, total_items, page, page_size, total_pages}`), not the bare
+   array in the API_SPEC §28 Phase 0 example.
+6. **`POST /ai/analyse-document` accepts an optional `task` field**
+   (API_SPEC §28: `{document_id, task?}`); if given it must be
+   `analyse_document` (else 400). Unknown extra fields are still rejected
+   (`extra="forbid"`).
+7. **Requirements PATCH cannot set status `verified`/`rejected`** (400 —
+   use `/verify` / `/reject`); `qa` may PATCH `status` only. This is
+   stricter than the API_SPEC §16 Phase 0 row ("qa may update
+   `status`/`verified_*`").
+8. **`explain-issue` `issue_id` is a reference only in Phase 3** — QA/QC
+   issues are a Phase 5 entity, so there is no issue record to link to;
+   `description` is required.
+9. **Binary documents have no text parser in Phase 3.** A binary PDF/DOCX
+   returns 422 `no_extractable_text` instead of being silently skipped.
+10. **Generic structured output is not Pydantic-validated** — the task
+    flows (extraction/review) are; `generate_structured_output` validates
+    against the caller-supplied JSON schema in the adapter and returns the
+    result as-is, labelled.
+11. **Phase 3 treats ALL AI tasks as confidential by default** — the
+    §7.2.3 non-confidential determination in `AI_PROVIDER_ARCHITECTURE.md`
+    is not implemented (fail-closed); the gate runs after routing but
+    before any provider call.
+12. **`ai_sessions` has three additions vs DATABASE_SCHEMA §12.1:**
+    `result_json`, `fallback_used`, `prompt_template_version` (documented
+    in that section's Phase 3 note).
+13. **Provider HTTP clients use `trust_env=False`.** The VM's egress-proxy
+    env contains a `NO_PROXY` value with bracketed IPv6 entries (`[::1]`)
+    that httpx cannot parse, which broke every adapter call at client
+    construction with a confusing generic error. A deployment that needs
+    an egress proxy must configure it explicitly (Phase 6).
+14. **Two bugs found live and fixed during verification** (see the live
+    smoke below):
+    - Multi-item extraction 500'd: `_create_requirement_rows` queried the
+      next reference per item but flushed only after the loop, so every
+      item got `REQ-001` and the insert violated
+      `UNIQUE (project_id, reference)`. Fixed by assigning references
+      sequentially from one base number; the partial unique indexes are
+      now also declared in the SQLAlchemy models so `create_all`-based
+      tests enforce them (previously only the migration did — which is why
+      the tests had not caught it).
+    - Local-adapter calls failed with "local request failed" — the
+      `trust_env=False` fix in (13).
+15. **Known Phase 2 gaps still open (unchanged):** Postgres/RLS execution
+    + Docker Compose + CI still unverified (no Docker/Postgres in the VM);
+    XLSX IO import missing; rate limiter per-process only; `FORCE RLS`
+    not enabled; no password reset; `.github/workflows/ci.yml` still must
+    be added via the GitHub web UI (API returns 403 for workflow files).
+    `ci.yml` was NOT changed by Phase 3 — the backend job already
+    installs `requirements.txt`, runs pytest and checks migrations on
+    SQLite; no Phase 3 CI step change was needed.
+
+### Verification — exact commands and results (2026-12-09, this VM)
+
+#### Backend (`apps/api`, Python 3.12.3)
+
+- Full suite:
+  `cd apps/api && DATABASE_URL=sqlite:// .venv/bin/python -m pytest -q`
+  → **117 passed, 1 warning** (Phase 2 baseline was 62; +55 new:
+  gateway 21, sessions 13, extraction 15, sequences/HLC 8, RLS 6,
+  minus 3 replaced old gateway tests). The final run was after the
+  multi-item reference fix and the `trust_env=False` fix.
+- Migration cycle on fresh SQLite:
+  `DATABASE_URL=sqlite:////tmp/bmspro-p3-fresh.db .venv/bin/alembic upgrade head`
+  → head `0004`; `downgrade -1` → `0003`; `upgrade head` → `0004`;
+  `alembic current` = `0004 (head)`.
+- Live uvicorn smoke (fresh SQLite DB, port 8126,
+  `STORAGE_PATH=/tmp/bmspro-live-p3-storage`,
+  `SECRET_KEY=test-secret-key-do-not-use-in-production`,
+  `LOCAL_AI_BASE_URL=http://127.0.0.1:8899`,
+  `AI_DEFAULT_PROVIDER=local`; the local endpoint was a tiny
+  stdlib-only stub server returning canned OpenAI-compatible responses
+  — a TEST STUB, not a real AI provider, labelled as such here):
+  register → login → create project → upload `.txt` document →
+  `POST /ai/analyse-document` → **202 completed, provider mode, 2
+  requirements created `REQ-001` (performance) + `REQ-002` (safety),
+  `ai_extracted=true`** → verify `REQ-001` → verified →
+  `POST /projects/{id}/control-sequences/draft` → **202 completed,
+  `ai_generated=true`, status `draft`** → approve → approved,
+  `unverified: false` → HLC create → `HLC-001` created →
+  `GET /ai/providers` → local healthy (latency 27 ms) → session usage →
+  1 row, local/local-model, success, 180 tokens, cost 0.0 USD → audit →
+  10 records, 4 `ai_call` → cross-org access (project / requirement /
+  session / sequence as a second org's user) → **404** → unauthenticated
+  → **401**. The stub script is `/tmp/bmspro-p3-stub.py` (not in the repo).
+- Privacy-gate live check (second server, port 8127,
+  `OPENAI_API_KEY=dummy-not-a-real-key` — a clearly fake placeholder,
+  never a real key — `AI_DEFAULT_PROVIDER=openai`): `GET /ai/health` →
+  openai `configured`, anthropic/gemini `not_configured`, local
+  `configured`; `POST /ai/sessions` (generate_text, no consent, no
+  per-request flag) → **422 `ai_authorisation_required`**, session
+  `failed`, **usage rows for that session: 0** (zero provider calls).
+  No authorised call was attempted — a live provider call with any key
+  was never made.
+- Secret grep (repo-wide, excluding `node_modules`, `.venv`, `.git`):
+  patterns for `sk-…`, `sk-ant-…`, `AKIA…`, `ghp_…`, `xox…`, `AIza…` →
+  **no matches** except the labelled fake string
+  `sk-test-secret-xyz` in `tests/test_ai_sessions.py:223` (a test that
+  asserts no key material appears in responses). `.env.example` contains
+  placeholders only. The dummy key above was passed via shell env only
+  and appears nowhere in the repo.
+
+#### Frontend — sibling workstream (not this section)
+
+The frontend worker builds the Phase 3 UI against the same API contract.
+Notes it reported back for this section:
+
+- `GET /ai/providers` returns an empty array when nothing is configured
+  — that is the contract (see deviation 4 above), not a bug; use
+  `GET /ai/health` for the `not_configured` view.
+- `POST /ai/analyse-document` accepts an optional `task` field (see
+  deviation 6 above).
+- The frontend e2e spec's single-item extraction workaround is GONE:
+  the coordinator reverted the spec to a multi-item document (3 bulleted
+  requirements) after the backend fix (deviation 14) and the live
+  `phase3.spec.ts` passes with it — see the coordinator reconciliation
+  section below.
+
+### What was NOT verified locally — needs CI / a Docker host
+
+- **Postgres/RLS execution (T-11/T-12):** migration 0004 RLS SQL was
+  verified against SQLite only (linearity + policy presence in the
+  migration). Postgres execution, Docker Compose run, and the CI run
+  were NOT verified locally (no Docker/Postgres in this VM).
+- **No live provider call:** by design — no provider keys exist in this
+  VM. OpenAI/Anthropic/Gemini adapters were verified only through
+  labelled fakes in tests and the local stub in the live smoke. Never
+  claim a live provider call works.
+- **Playwright / frontend:** the sibling's scope; only backend checks
+  were run here.
+- **Phase 4 NOT started.**
+
+### Phase 3 handover note (routing, fallback, disclaimer, numbers)
+
+- **Routing table** (all values are deployment config; all unset by
+  default — no provider hardcoded as default in code):
+  explicit `provider`/`model` preference → per-task env override
+  (`AI_ANALYSE_*` for analyse_document, `AI_STRUCTURED_*` for
+  generate_structured_output, `AI_REVIEW_*` for
+  review_engineering_requirements, `AI_EXPLAIN_*` for
+  explain_engineering_issue) → `AI_DEFAULT_PROVIDER`/`AI_DEFAULT_MODEL`
+  → provider's own default model (OpenAI `gpt-4o-mini`, Anthropic
+  `claude-sonnet-4-5`, Gemini `gemini-2.0-flash`, local `local-model`).
+  With all unset the gateway raises `NotConfiguredError`.
+- **Fallback list:** `AI_FALLBACK_PROVIDERS` — empty by default (no
+  fallback approved). At most one fallback attempt per task, only on a
+  retryable (transient/rate_limited) failure after retries; the fallback
+  call's usage row has status `fallback` on success, and the session
+  records `provider`/`model` actually used + `fallback_used`.
+- **Disclaimer:** "AI-generated engineering assistance. Verify before
+  use. Do not deploy to live equipment."
+- **Timeouts / retry:** 60s interactive / 180s document analysis / 10s
+  health; max 3 attempts total; backoff `base * 2^(n-1) + uniform(0,
+  0.5*base)`, base 1.0s; only transient/rate_limited retried.
+- **Health-check interval:** 300s (`AI_HEALTH_CHECK_INTERVAL_SECONDS`);
+  a provider is healthy only after 2 consecutive successes.
+- **Quota:** 1000 AI calls/month/org by default
+  (`AI_MONTHLY_CALL_QUOTA_PER_ORG`).
+- **Cost:** estimates from the price table (USD), NULL when the
+  provider/model price is unknown; local = 0.0.
+- **Nothing was pushed to GitHub.** The local tree is ahead of
+  `jasimcse25/bmspro` `main` (Phase 2, head `5bf7116`); pushing is the
+  parent/coordinator's decision.
+
+## Phase 3 — COMPLETE (coordinator reconciliation, 2026-12-09)
+
+Md approved Phase 3 on 2026-12-09. Backend and frontend were built by
+two workers and reconciled here. Phase 3 is complete against roadmap §5.
+Nothing was pushed to GitHub by the workers; pushing is the parent's job.
+
+### Frontend (Phase 3)
+
+- `/ai` rebuilt on the real gateway API: provider health list (honest
+  "No AI providers are configured" empty state), start-a-session form
+  (task type, project/document pickers, optional provider preference,
+  explicit `authorised_to_send_externally` checkbox with plain-language
+  explanation), session list with polling + cancel, per-org usage/cost
+  summary (cost labelled "estimate"). A 422
+  `ai_authorisation_required` surfaces as an explicit consent prompt
+  with a one-request authorise-and-retry button — never an auto-retry.
+- `/ai/sessions/[id]` session detail: result, advisory findings,
+  extraction summary, per-session usage/cost (owner/admin), fallback
+  badge, cancel.
+- `/projects/[id]/requirements`: list with filters, source-document
+  link, category, AI-extracted badge + "Unverified — AI-generated,
+  needs human review", verify/reject, edit/delete, "Extract from
+  document" with local-vs-AI mode label, "Review requirements" with the
+  explicit note that findings are advisory and do **not** change
+  requirement status.
+- `/projects/[id]/sequences`: SDS/SOO list (version + status),
+  create/edit (approved versions cannot be edited in place), version
+  history, new-version, human approve, AI draft endpoint, DRAFT banner.
+- `/projects/[id]/hlc`: HLC list/create/edit linked to a control
+  sequence + IO points, status/result updates; labelled "High-level
+  check / logic record" with a note that the exact meaning of "HLC" is
+  awaiting confirmation — no other expansion invented.
+- Org AI consent toggle: `PATCH /organisations/{id}` with
+  `ai_consent_external_providers` (owner/admin) already existed from
+  Phase 1; the settings page already surfaced it — only explanatory
+  copy was added.
+- `lib/ai.ts` (labelling/polling helpers), `components/ai-labels.tsx`
+  (shared badges/disclaimer/DRAFT banner). No page renders demo data
+  as real.
+
+### Roadmap §5 exit criteria — consolidated
+
+| Criterion | Result |
+|---|---|
+| All six `IAiProvider` methods work through the gateway for at least one configured provider (integration-tested; test credentials only) | **MET with a labelled local stub** — all six methods run through the gateway against the local adapter (local stub endpoint in live smoke) and labelled fakes in tests. No live external provider call was made or claimed (no keys exist in this VM); a real-provider integration test still needs staging credentials. |
+| Privacy gate tested: unauthorised external-provider send returns `422` and **no provider call is made** (asserted by a mock/spy, not just the status code) | **MET** — live check with a dummy key: 422 `ai_authorisation_required`, session failed, **0 usage rows** (zero provider calls). Unit tests also assert it via spy. |
+| Structured output validated by Pydantic; an invalid provider response fails the session (does not store invalid data) | **MET** — task-flow structured output validated; invalid → session `failed`, nothing invalid stored. (Generic structured output is not Pydantic-validated — see backend deviations.) |
+| Fallback works only for an approved fallback and is recorded as `fallback` in usage | **MET in tests** — approved-fallback-only, one fallback attempt, usage row `fallback`. Fallback list is empty by default (no fallback approved). |
+| Every provider call creates a usage row with the correct provider/model/status/cost | **MET** — usage rows for success/failed/fallback/cancelled; live smoke: 1 row, success, 180 tokens, cost 0.0 USD. |
+| AI output labelled unverified in API and UI; verifying/approving is a human action that records the reviewer | **MET** — API + UI carry `ai_generated`/`unverified`/disclaimer; verify/approve record `verified_by`/`approved_by` + timestamps. |
+| Isolation suite extended to AI sessions (T-14 green) | **MET locally on SQLite** — cross-org project/requirement/session/sequence → 404 in live smoke; pytest 117 passed incl. isolation tests. RLS *execution* still not verified (no Postgres). |
+| No provider credential exposed via any API, log, or frontend bundle (verified by a test/grep check in CI) | **MET by grep + test** — repo-wide secret grep clean except the labelled fake in a leakage test; no credential field exists in any API schema. |
+
+### Coordinator's independent verification (2026-12-09, this VM)
+
+| Command | Result |
+|---|---|
+| `apps/api: DATABASE_URL=sqlite:////tmp/bmspro-p3-coord.db .venv/bin/python -m pytest -q` | PASS — **117 passed**, 1 warning |
+| `apps/api: alembic upgrade head / downgrade -1 / upgrade head` on a fresh SQLite DB | PASS — 0001→0002→0003→0004, head `0004`, reversible |
+| `apps/web: npx tsc --noEmit` | PASS — exit 0 |
+| `apps/web: npm run lint` | PASS — no warnings/errors |
+| `apps/web: npm test` | PASS — 6 files, **57/57** (was 37/37; +20 AI tests) |
+| `apps/web: npm run build` | PASS — 15 routes (4 new: `/ai/sessions/[id]`, `/projects/[id]/requirements`, `/sequences`, `/hlc`) |
+| `apps/web: npx playwright test e2e/smoke.spec.ts` (backend stopped) | PASS — **7/7** |
+| `apps/web: E2E_LIVE_API=1 npx playwright test e2e/phase3.spec.ts` (fresh SQLite, uvicorn :8000, production build) | PASS — **1/1**, with the spec reverted to a **multi-item** document (3 draft requirements extracted locally, 1 verified, AI draft refused 422 `provider_not_configured`, manual sequence DRAFT → approved, HLC created + result set) |
+| `apps/web: npm run test:e2e:live` (auth + phase2 + phase3) | PASS — **3/3** |
+| `apps/web: npx playwright test` (full suite, backend stopped) | PASS — **7 passed, 3 skipped** (live specs correctly skip without `E2E_LIVE_API=1`) |
+| Secret grep over `apps/web/{app,lib,components,e2e}` | PASS — no matches |
+
+### Remaining gaps / carry-overs (recorded, not hidden)
+
+1. **Postgres/RLS execution, Docker Compose run, CI run: NOT verified**
+   (no Docker/Postgres in this VM). Migration 0004 verified against
+   SQLite only. Must be verified in CI / on a Docker host.
+2. **No live external provider call** (no keys); adapters verified via
+   labelled fakes + local stub only. **Default provider/model still
+   unset** — no provider is hardcoded; Md must still choose the default
+   provider/model and approved fallback list (config only, no code
+   change needed).
+3. **HLC exact expansion STILL UNCONFIRMED by Md.** Implemented per
+   `DATABASE_SCHEMA.md` §7.3 as a high-level check/logic record. Needs
+   Md's confirmation; if he revises the meaning, the table is revised
+   by migration, not by silent reinterpretation.
+4. Binary PDF/DOCX text extraction not implemented (422
+   `no_extractable_text`); XLSX import, password reset, per-process
+   rate limiter still open (Phase 2 carry-overs); `FORCE RLS` not
+   enabled (Phase 6).
+5. Privacy-gate 422 path could not be live-tested through the UI (it
+   only triggers when an external provider is configured); covered by
+   backend live check + unit tests only.
+6. `.github/workflows/ci.yml` still cannot be pushed via the GitHub API
+   (403 for workflow files) — it must be added via the GitHub web UI.
+   No CI step change was needed in Phase 3.
+
+## Phase 4 — NOT STARTED
+
+Planned: FAT/SFAT, SAT, HVAC templates, BACnet/Modbus offline tools
+(`docs/IMPLEMENTATION_ROADMAP.md` §6). Phase 4 starts only after the
+Phase 3 review passes. Nothing in Phase 4 has been built.
 
 ## Published to GitHub — Phase 2 (2026-12-09)
 

@@ -7,10 +7,12 @@ import { defineConfig, devices } from "@playwright/test";
  * and the unauthenticated redirect of protected routes.
  * `e2e/auth.spec.ts` is the live login → dashboard flow and
  * `e2e/phase2.spec.ts` is the live Phase 2 flow (project + entities +
- * document + IO import → dashboard counts); both are skipped unless
- * E2E_LIVE_API=1 and a backend is running at NEXT_PUBLIC_API_URL
- * (see the spec headers). The web server under test is the production build
- * (`npm run build` first, then `npm start` on :3000).
+ * document + IO import → dashboard counts); `e2e/phase3.spec.ts` is the
+ * live Phase 3 flow (AI gateway → requirements → SDS/SOO draft → HLC);
+ * all three live specs are skipped unless E2E_LIVE_API=1 and a backend
+ * is running at NEXT_PUBLIC_API_URL (see the spec headers). The web
+ * server under test is the production build (`npm run build` first,
+ * then `npm start` on :3000).
  */
 export default defineConfig({
   expect: { timeout: 10_000 },

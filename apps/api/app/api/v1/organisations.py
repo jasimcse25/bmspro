@@ -22,6 +22,7 @@ from app.models.auth import Invitation
 from app.models.organisation import Organisation
 from app.models.user import Membership, User
 from app.schemas.organisation import (
+    AiConsentUpdate,
     InvitationRead,
     MembershipCreate,
     MembershipRead,
@@ -126,6 +127,33 @@ def update_organisation(
         setattr(org, field, value)
     write_audit(db, action="update", resource_type="organisation", organisation_id=org.id,
                 user_id=user.id, resource_id=org.id, details={"fields": list(payload.model_dump(exclude_unset=True))})
+    db.commit()
+    db.refresh(org)
+    return org
+
+
+@router.patch("/{org_id}/ai-consent", response_model=OrganisationRead)
+def set_ai_consent(
+    org_id: str,
+    payload: AiConsentUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Set the organisation-level AI consent flag (Phase 3).
+
+    Owner/admin only. This is the standing authorisation for the AI
+    privacy gate (AI_PROVIDER_ARCHITECTURE §7.2): with consent True,
+    the gateway may send content to external providers; without it, a
+    per-request `authorised_to_send_externally` is required. The same
+    flag is also settable via PATCH /organisations/{id}.
+    """
+    ctx = _member_org_ctx(org_id, user, db)
+    ctx.require_roles("owner", "admin")
+    org = ctx.organisation
+    org.ai_consent_external_providers = payload.ai_consent_external_providers
+    write_audit(db, action="entitlement_change", resource_type="organisation",
+                organisation_id=org.id, user_id=user.id, resource_id=org.id,
+                details={"ai_consent_external_providers": payload.ai_consent_external_providers})
     db.commit()
     db.refresh(org)
     return org

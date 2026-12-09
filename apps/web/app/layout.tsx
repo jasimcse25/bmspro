@@ -21,7 +21,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
               <TopNav />
               <main className="flex-1 p-6">{children}</main>
               <footer className="border-t border-slate-800 px-6 py-4 text-xs text-slate-500">
-                BMS Engineering Pro AI — Phase 2. Real JWT authentication via httpOnly-cookie
+                BMS Engineering Pro AI — Phase 3. Real JWT authentication via httpOnly-cookie
                 session; data pages read the live API when signed in.
               </footer>
             </div>

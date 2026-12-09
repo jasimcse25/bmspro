@@ -506,12 +506,15 @@ Base: `/api/v1/projects/{project_id}/requirements`.
 | `…/requirements` | GET | JWT; any member | List. Filters: `status`, `category`, `priority`, `ai_extracted`, `search`. Sort: `reference`, `created_at`. |
 | `…/requirements` | POST | JWT; `owner`, `admin`, `engineer` | Create. Body: `{reference, title, description?, category?, priority?, source_document_id?}`. `201`. |
 | `…/requirements/{requirement_id}` | GET | JWT; any member | Get. |
-| `…/requirements/{requirement_id}` | PATCH | JWT; `owner`, `admin`, `engineer`, `qa` | Update. `qa` may update `status`/`verified_*` only (enforced in the service layer). |
+| `…/requirements/{requirement_id}` | PATCH | JWT; `owner`, `admin`, `engineer`, `qa` | Update. `qa` may update `status` only (enforced in the service layer). **Phase 3 deviation:** PATCH cannot set status `verified` or `rejected` (400 — use `/verify` / `/reject`); `verified_by`/`verified_at` are set only by those endpoints, not by PATCH. |
 | `…/requirements/{requirement_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
 | `…/requirements/{requirement_id}/verify` | POST | JWT; `qa`, `owner`, `admin` | Mark verified: sets `verified_by`/`verified_at`, `status=verified`. Body: `{note?}`. |
-| `…/requirements/extract` | POST | JWT; `owner`, `admin`, `engineer` | AI extraction from a document (creates an `ai_session`; see §28). Body: `{document_id}`. Returns `202 {ai_session_id}`. (Phase 3.) |
+| `…/requirements/{requirement_id}/reject` | POST | JWT; `qa`, `owner`, `admin` | Mark rejected: sets `verified_by`/`verified_at`, `status=rejected`. Body: `{note?}`. (Phase 3 addition — the reject endpoint is the counterpart to verify.) |
+| `…/requirements/extract` | POST | JWT; `owner`, `admin`, `engineer` | AI extraction from a document (creates an `ai_session`; see §28). Body: `{document_id, project_id?, task?, authorised_to_send_externally?}`. `task`, if given, must be `analyse_document`. Returns `202` with the completed session (see §28). (Phase 3 — implemented.) |
 
 **Requirement schema:** `{id, organisation_id, project_id, source_document_id, reference, title, description, category, priority, status, ai_extracted, ai_session_id, verified_by, verified_at, created_at, updated_at, created_by}`.
+
+**Phase 3 implementation notes (2026-12-09):** CRUD, verify, reject and extract are implemented. Extracted references are auto-assigned sequentially per project (`REQ-001`, `REQ-002`, …); manually created requirements supply their own `reference` (duplicate → 409). Review findings from `review_engineering_requirements` (§28) are advisory only and never change a requirement's status. `status` values: `draft`, `in_review`, `approved`, `implemented`, `verified`, `rejected`.
 
 ---
 
@@ -524,14 +527,17 @@ Base: `/api/v1/projects/{project_id}/control-sequences`.
 | `…/control-sequences` | GET | JWT; any member | List. Filters: `sequence_type` (`sds`/`soo`), `status`, `system_id`, `search`. Sort: `reference`, `created_at`. |
 | `…/control-sequences` | POST | JWT; `owner`, `admin`, `engineer` | Create version 1. Body: `{reference, title, sequence_type, content, system_id?, source_document_id?}`. `201`. |
 | `…/control-sequences/{sequence_id}` | GET | JWT; any member | Get (a specific version). |
-| `…/control-sequences/{sequence_id}` | PATCH | JWT; `owner`, `admin`, `engineer` | Update draft fields (`content`, `title`). Approved sequences are not edited in place — create a new version. |
+| `…/control-sequences/{sequence_id}` | PATCH | JWT; `owner`, `admin`, `engineer` | Update draft fields (`content`, `title`). Approved sequences are not edited in place — create a new version. **Phase 3:** PATCH is allowed only for `draft`/`in_review` sequences; `approved`/`superseded`/`archived` → 409. |
 | `…/control-sequences/{sequence_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
-| `…/control-sequences/{sequence_id}/new-version` | POST | JWT; `owner`, `admin`, `engineer` | Create the next version (copies content; old version becomes `superseded` when the new one is approved — Phase 3 rule). `201`. |
-| `…/control-sequences/{sequence_id}/approve` | POST | JWT; `owner`, `admin`, `engineer` | Approve: sets `status=approved`, `approved_by`/`approved_at`. Body: `{note?}`. |
+| `…/control-sequences/{sequence_id}/new-version` | POST | JWT; `owner`, `admin`, `engineer` | Create the next version (copies content; version = max+1, status `draft`; the old version becomes `superseded` when the new one is approved). `201`. |
+| `…/control-sequences/{sequence_id}/approve` | POST | JWT; `owner`, `admin`, `engineer` | Approve: sets `status=approved`, `approved_by`/`approved_at`, and supersedes other approved versions of the same reference. Body: `{note?}`. Approving an already-approved version → 409. |
+| `…/control-sequences/draft` | POST | JWT; `owner`, `admin`, `engineer` | AI-draft a sequence via the gateway. Body: `{reference, title, sequence_type, system_id?, source_document_id?, provider?, model?, authorised_to_send_externally?}`. Returns `202` with the completed session and the created sequence (`ai_generated: true`, status `draft`, unverified). Requires a configured provider — with no provider it returns `422 provider_not_configured` and creates nothing. Duplicate reference → 409 before any provider call. (Phase 3 — implemented.) |
 
 **Schema:** `{id, organisation_id, project_id, system_id, reference, title, sequence_type, version, content, status, source_document_id, ai_generated, ai_session_id, approved_by, approved_at, created_at, updated_at, created_by}`.
 
 > AI-generated sequences are labelled `ai_generated: true` and are unverified assistance until reviewed and approved by a human. Approval is a human action recorded here.
+
+**Phase 3 implementation notes (2026-12-09):** CRUD, `new-version`, `approve` and AI `draft` are implemented (base path is `/api/v1/projects/{project_id}/control-sequences`; the Phase 0 name `/sequences` is not used). Sequence read responses also carry computed `unverified` (true unless `approved`) and `disclaimer` fields for AI-generated rows.
 
 ---
 
@@ -544,10 +550,12 @@ Base: `/api/v1/projects/{project_id}/hlc`.
 | `…/hlc` | GET | JWT; any member | List. Filters: `status`, `check_type`, `control_sequence_id`, `search`. |
 | `…/hlc` | POST | JWT; `owner`, `admin`, `engineer` | Create. Body: `{reference, title, description?, check_type?, control_sequence_id?, io_point_ids?[]}`. `201`. |
 | `…/hlc/{hlc_id}` | GET | JWT; any member | Get (includes linked `io_point_ids`). |
-| `…/hlc/{hlc_id}` | PATCH | JWT; `owner`, `admin`, `engineer`, `qa` | Update (`status`, `result`, `description`). |
+| `…/hlc/{hlc_id}` | PATCH | JWT; `owner`, `admin`, `engineer`, `qa` | Update (`status`, `result`, `description`). `qa` may update `status`/`result`/`description` only. Replacing `io_point_ids` is allowed (replaces the link rows). |
 | `…/hlc/{hlc_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
 
 **Schema:** `{id, organisation_id, project_id, control_sequence_id, reference, title, description, check_type, status, result, io_point_ids, created_at, updated_at, created_by}`.
+
+**Phase 3 implementation notes (2026-12-09):** CRUD is implemented exactly per this section. HLC is a high-level check/logic record (see `DATABASE_SCHEMA.md` §7.3) — **the exact expansion of "HLC" is still unconfirmed by Md**; this endpoint set needs his confirmation. `status` uses the issue lifecycle (`open`, `in_progress`, `resolved`, `verified`, `closed`, `rejected`); `check_type` allowlist: `logic`, `interlock`, `alarm`, `energy`, `other`. Create/PATCH validate `control_sequence_id` (same project + org, else 404) and `io_point_ids` (same project + org, else 400); duplicate `reference` per project → 409.
 
 ---
 
@@ -731,16 +739,18 @@ Base: `/api/v1/ai`. Full behaviour: `AI_PROVIDER_ARCHITECTURE.md`. All AI endpoi
 
 | Endpoint | Method | Auth / Roles | Description |
 |---|---|---|---|
-| `/api/v1/ai/providers` | GET | JWT; any member | List configured providers and health: `[{provider, model?, healthy, latency_ms?, last_checked_at}]`. No credentials. |
-| `/api/v1/ai/providers/{provider}/health` | GET | JWT; `owner`, `admin` | Health check for one provider (calls `IAiProvider.check_health`). |
+| `/api/v1/ai/providers` | GET | JWT; any member | List configured providers and health: `[{provider, model?, healthy, latency_ms?, last_checked_at}]`. No credentials. **Only configured providers are listed** — a provider with no key/base URL is not listed at all (use `GET /api/v1/ai/health`, which reports all four providers with `configured`/`not_configured` status). |
+| `/api/v1/ai/providers/{provider}/health` | GET | JWT; `owner`, `admin` | Health check for one provider (calls `IAiProvider.check_health`). Unknown provider → 404. |
 | `/api/v1/ai/sessions` | GET | JWT; any member | List AI sessions in the active org/project. Filters: `project_id`, `task_type`, `status`, `provider`. Page-based. |
-| `/api/v1/ai/sessions` | POST | JWT; `owner`, `admin`, `engineer` | Start an AI session. Body: `{task_type, project_id?, document_id?, input, provider? (optional preference — routing may override), model?}`. Returns `202 {ai_session_id, status:"running"}`. The privacy gate (§28.1) runs before any provider call. |
+| `/api/v1/ai/sessions` | POST | JWT; `owner`, `admin`, `engineer` | Start an AI session. Body: `{task_type, project_id?, document_id?, input, provider? (optional preference — routing may override), model?, structured_schema?, authorised_to_send_externally?}`. **Phase 3: sessions run inline (no Celery), so the response is `202` with the session's FINAL status (`completed` / `failed` / `cancelled`) and `ai_session_id`, not only `"running"`.** Clients may still poll `GET /ai/sessions/{id}`. The privacy gate (§28.1) runs before any provider call. Pre-call refusals (privacy gate 422 `ai_authorisation_required`, quota 403 `entitlement_required`, not-configured 422 `provider_not_configured`) are returned as error responses with `details.ai_session_id` and the session already marked `failed`; a failure during/after a provider call returns `202` with the session status `failed`. |
 | `/api/v1/ai/sessions/{session_id}` | GET | JWT; any member | Get session status + result summary. Full AI output is returned here once completed; it is labelled `ai_generated: true` / `unverified: true` until human review. |
-| `/api/v1/ai/sessions/{session_id}/cancel` | POST | JWT; `owner`, `admin`, `engineer` | Cancel a running session. |
-| `/api/v1/ai/sessions/{session_id}/usage` | GET | JWT; `owner`, `admin` | Usage/cost records for the session: `[{provider, model, prompt_tokens, completion_tokens, total_tokens, cost_estimate, currency, latency_ms, status}]`. |
-| `/api/v1/ai/analyse-document` | POST | JWT; `owner`, `admin`, `engineer` | Convenience endpoint for `analyse_document`: `{document_id, task?}` → `202 {ai_session_id}`. (Phase 3.) |
-| `/api/v1/ai/review-requirements` | POST | JWT; `owner`, `admin`, `engineer` | Convenience endpoint for `review_engineering_requirements`: `{project_id, requirement_ids?[]}` → `202 {ai_session_id}`. (Phase 3.) |
-| `/api/v1/ai/explain-issue` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Convenience endpoint for `explain_engineering_issue`: `{project_id, issue_id? \| description}` → `202 {ai_session_id}`. (Phase 3.) |
+| `/api/v1/ai/sessions/{session_id}/cancel` | POST | JWT; `owner`, `admin`, `engineer` | Cancel a running session. Cancelling a terminal session → 409. |
+| `/api/v1/ai/sessions/{session_id}/usage` | GET | JWT; `owner`, `admin` | Usage/cost records for the session. **Phase 3 deviation:** returns the standard pagination envelope (`{items, total_items, page, page_size, total_pages}`), not the bare array in the Phase 0 example. |
+| `/api/v1/ai/analyse-document` | POST | JWT; `owner`, `admin`, `engineer` | Convenience endpoint for `analyse_document`: `{document_id, project_id?, task?, authorised_to_send_externally?}` → `202` with the completed session. `task`, if given, must be `analyse_document`. Two modes: (a) a provider is configured — provider extraction, requirements stored with `ai_extracted: true`; (b) no provider configured — deterministic local text parsing, clearly labelled `extraction_mode: "local"` / `"local extraction, no AI provider"`, requirements stored with `ai_extracted: false` and `ai_generated: false`. A document with no extractable text (e.g. a binary PDF — no PDF/DOCX text parser in Phase 3) → 422 `no_extractable_text`. (Phase 3 — implemented.) |
+| `/api/v1/ai/review-requirements` | POST | JWT; `owner`, `admin`, `engineer` | Convenience endpoint for `review_engineering_requirements`: `{project_id, requirement_ids?[]}` → `202` with the completed session. Findings are advisory only and never change requirement status. Requires a configured provider (no local review in Phase 3) → 422 `provider_not_configured` otherwise. (Phase 3 — implemented.) |
+| `/api/v1/ai/explain-issue` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Convenience endpoint for `explain_engineering_issue`: `{project_id, issue_id? \| description}` → `202` with the completed session. **Phase 3: `issue_id` is a reference only — QA/QC issues are a Phase 5 entity, so there is no issue record to link to yet; `description` is required.** Requires a configured provider → 422 `provider_not_configured` otherwise. (Phase 3 — implemented.) |
+
+**Phase 3 implementation notes (2026-12-09):** the gateway, all four adapters (OpenAI, Anthropic, Gemini, local OpenAI-compatible), the sessions API and the three convenience endpoints are implemented and verified locally (SQLite only; no live provider call — no keys exist in this VM). The default provider/model is an open question from Md: all routing env vars default to empty, and with none configured the gateway reports `not_configured` and refuses AI work honestly. Per-org monthly AI call quota: default **1000 calls/month/org** (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), exceeded → 403 `entitlement_required`. The org AI consent flag (`organisations.ai_consent_external_providers`) is settable via `PATCH /organisations/{org_id}/ai-consent` (owner/admin). See `AI_PROVIDER_ARCHITECTURE.md` §17 for the routing table, fallback list, timeouts/retry and health-check numbers.
 
 ### 28.1 Privacy / authorisation gate
 
@@ -838,6 +848,13 @@ Audit records are **read-only** via the API. There is no POST/PATCH/DELETE for a
   two-dimensional — per-IP *and* per-account — which slowapi's single
   key function per endpoint does not express cleanly, and the in-memory
   limiter avoids a new dependency; recorded here, not silently chosen.)
+- **AI quota** (Phase 3): per-org monthly AI call quota from config,
+  default **1000 calls/month/org** (`AI_MONTHLY_CALL_QUOTA_PER_ORG`).
+  Enforced in the gateway by counting `ai_usage_records` in the current
+  UTC month; exceeded → `403 entitlement_required` with the session
+  marked `failed`, and no provider call is made. This is an entitlement
+  limit, not a rate limit — it is not a sliding window and has no
+  `Retry-After` header.
 - **Idempotency:** `POST` endpoints that create resources accept an optional `Idempotency-Key` header (Phase 1+). Replaying the same key within the retention window returns the original response instead of creating a duplicate. AI session creation and file uploads are the first endpoints where this matters; Phase 1 records which endpoints support it.
 - **Request ids:** Every response carries an `X-Request-Id` header; clients should include it in bug reports. Server logs include it on every line for that request.
 

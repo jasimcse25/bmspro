@@ -3,7 +3,7 @@
 Postgres is not available in this VM, so RLS *execution* (T-11/T-12
 against a real Postgres 16) is NOT verified here — see
 IMPLEMENTATION_STATUS.md. What this module does verify:
-- migration 0002 exists, is linear (0001 -> 0002), and applies cleanly
+- migration 0004 exists, is linear (0001 -> 0002 -> 0003 -> 0004), and applies cleanly
   against SQLite (upgrade + downgrade + upgrade);
 - the migration file contains the RLS enablement + one policy per
   tenant table, with the fail-closed `current_setting(...) <> ''` guard;
@@ -23,6 +23,7 @@ from tests.conftest import TestingSession
 
 MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0002_phase1_auth_rls.py"
 MIGRATION_0003 = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0003_phase2_entities_documents.py"
+MIGRATION_0004 = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0004_phase3_ai_requirements_sequences_hlc.py"
 API_DIR = pathlib.Path(__file__).resolve().parents[1]
 ALEMBIC_BIN = API_DIR / ".venv" / "bin" / "alembic"
 
@@ -44,14 +45,17 @@ def test_migration_0002_exists_and_is_linear():
     m1 = (API_DIR / "alembic" / "versions" / "0001_initial.py").read_text()
     m2 = MIGRATION.read_text()
     m3 = MIGRATION_0003.read_text()
+    m4 = MIGRATION_0004.read_text()
     assert re.search(r'^revision = "0001"', m1, re.M) and 'down_revision = None' in m1
     assert re.search(r'^revision = "0002"', m2, re.M)
     assert re.search(r'^down_revision = "0001"', m2, re.M)
     assert re.search(r'^revision = "0003"', m3, re.M)
     assert re.search(r'^down_revision = "0002"', m3, re.M)
+    assert re.search(r'^revision = "0004"', m4, re.M)
+    assert re.search(r'^down_revision = "0003"', m4, re.M)
     r = _alembic("heads")
     assert r.returncode == 0, r.stderr
-    assert "0003" in r.stdout
+    assert "0004" in r.stdout
 
 
 def test_migration_0003_contains_rls_for_new_tenant_tables():
@@ -64,6 +68,24 @@ def test_migration_0003_contains_rls_for_new_tenant_tables():
         assert policy in text, policy
     assert "current_setting('app.current_organisation_id', true) <> ''" in text
     assert "FORCE ROW LEVEL SECURITY is deliberately NOT enabled" in text
+
+
+def test_migration_0004_contains_rls_for_new_tenant_tables():
+    text = MIGRATION_0004.read_text()
+    for table in ["requirements", "control_sequences", "hlc_records", "hlc_io_points",
+                  "ai_sessions", "ai_usage_records"]:
+        assert f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY" in text, table
+    for policy in ["requirements_tenant_policy", "control_sequences_tenant_policy",
+                   "hlc_records_tenant_policy", "hlc_io_points_tenant_policy",
+                   "ai_sessions_tenant_policy", "ai_usage_records_tenant_policy"]:
+        assert policy in text, policy
+    assert "current_setting('app.current_organisation_id', true) <> ''" in text
+    assert "FORCE ROW LEVEL SECURITY is deliberately NOT enabled" in text
+    # ai_sessions is created before the tables that reference it (Postgres
+    # requires the referenced table to exist when the FK is created).
+    order = [text.index(f'op.create_table(\n        "{t}",') for t in
+             ["ai_sessions", "requirements", "control_sequences"]]
+    assert order == sorted(order)
 
 
 def test_migration_0002_contains_rls_for_all_tenant_tables():
@@ -98,7 +120,8 @@ def test_migrations_apply_cleanly_on_sqlite(tmp_path):
     assert {"organisations", "users", "memberships", "projects", "io_points",
             "refresh_tokens", "invitations", "audit_records", "alembic_version",
             "buildings", "systems", "equipment", "controllers",
-            "documents", "document_revisions"} <= tables
+            "documents", "document_revisions", "requirements", "control_sequences",
+            "hlc_records", "hlc_io_points", "ai_sessions", "ai_usage_records"} <= tables
 
 
 def test_set_tenant_context_is_noop_on_sqlite():

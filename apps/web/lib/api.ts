@@ -279,6 +279,35 @@ export const AiHealthSchema = z.object({
 });
 export type AiHealth = z.infer<typeof AiHealthSchema>;
 
+/**
+ * Lenient shape for the legacy /ai/health endpoint. The gateway has
+ * reported provider health both as `{configured: boolean}` and as
+ * `{status: "configured" | "not_configured"}` across phases; accept
+ * either so the AI page's "Not configured" fallback never breaks on a
+ * shape change. `legacyProviderHealthy` resolves the two spellings.
+ */
+export const LegacyAiHealthSchema = z.object({
+  providers: z
+    .record(
+      z.object({
+        configured: z.boolean().optional(),
+        model: z.string().nullable().optional(),
+        status: z.string().optional(),
+      }),
+    )
+    .optional(),
+  status: z.string(),
+});
+export type LegacyAiHealth = z.infer<typeof LegacyAiHealthSchema>;
+
+export function legacyProviderHealthy(
+  info: { configured?: boolean; status?: string } | undefined,
+): boolean {
+  if (!info) return false;
+  if (typeof info.configured === "boolean") return info.configured;
+  return info.status === "configured";
+}
+
 // ------------------------------------------------------------ pagination
 /** The Phase 2 list envelope (API_SPECIFICATION §3). */
 export function pageSchema<T>(itemSchema: z.ZodType<T>) {
@@ -644,6 +673,11 @@ export async function getRootHealth(): Promise<Health> {
 
 export async function getAiHealth(): Promise<AiHealth> {
   return requestJson("/api/v1/ai/health", AiHealthSchema, { authenticated: false });
+}
+
+/** Lenient legacy health read for the AI page's provider fallback. */
+export async function getLegacyAiHealth(): Promise<LegacyAiHealth> {
+  return requestJson("/api/v1/ai/health", LegacyAiHealthSchema, { authenticated: false });
 }
 
 // -------------------------------------------------------------------- auth
@@ -1195,6 +1229,685 @@ export async function validateIoPoints(
 ): Promise<ValidateResponse> {
   return requestJson("/api/v1/io-points/validate", ValidateResponseSchema, {
     init: { method: "POST", ...jsonBody({ project_id: projectId ?? null, rows }) },
+    organisationId,
+  });
+}
+
+// ------------------------------------------------------------- AI gateway
+// Phase 3 (API_SPECIFICATION.md §28, DATABASE_SCHEMA.md §12).
+//
+// Contract notes:
+// - GET /ai/providers returns a bare array (not the page envelope).
+// - POST /ai/sessions returns 202 {ai_session_id, status:"running"}.
+// - GET /ai/sessions/{id}/usage returns usage rows (array or envelope —
+//   both are accepted; see getAiSessionUsage).
+// - Every AI result carries {ai_generated:true, unverified:true,
+//   disclaimer:"AI-generated engineering assistance. Verify before use.
+//   Do not deploy to live equipment."} — see lib/ai.ts AI_DISCLAIMER.
+// - An unauthorised external send is 422 ai_authorisation_required and
+//   NO provider call is made; the UI surfaces it as a consent prompt and
+//   never auto-retries with authorisation the user did not give.
+// - No provider is configured in the dev VM: providers report
+//   "Not configured" honestly and no AI call is faked.
+
+export const AiProviderSchema = z.object({
+  healthy: z.boolean(),
+  last_checked_at: z.string().nullable().optional(),
+  latency_ms: z.number().nullable().optional(),
+  model: z.string().nullable().optional(),
+  provider: z.string(),
+});
+export type AiProvider = z.infer<typeof AiProviderSchema>;
+
+/**
+ * AI session. `result` is opaque structured output (shape depends on
+ * task_type) — the UI renders it generically via lib/ai.ts
+ * `resultToText` / `extractFindings`, never inventing fields.
+ */
+export const AiSessionSchema = z.object({
+  ai_generated: z.boolean().optional(),
+  authorised_to_send_externally: z.boolean().optional(),
+  completed_at: z.string().nullable().optional(),
+  created_at: z.string().optional(),
+  disclaimer: z.string().nullable().optional(),
+  document_id: z.string().nullable().optional(),
+  error_message: z.string().nullable().optional(),
+  /** "local" for deterministic local extraction, "provider" for a real provider call. */
+  extraction_mode: z.string().nullable().optional(),
+  fallback_used: z.boolean().optional(),
+  id: z.string(),
+  input_summary: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+  organisation_id: z.string().optional(),
+  output_summary: z.string().nullable().optional(),
+  project_id: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
+  result: z.unknown().optional(),
+  started_at: z.string().nullable().optional(),
+  status: z.string(),
+  task_type: z.string(),
+  unverified: z.boolean().optional(),
+  updated_at: z.string().optional(),
+  user_id: z.string().optional(),
+});
+export type AiSession = z.infer<typeof AiSessionSchema>;
+
+export const AiSessionCreateResponseSchema = z.object({
+  ai_session_id: z.string(),
+  status: z.string(),
+});
+export type AiSessionCreateResponse = z.infer<typeof AiSessionCreateResponseSchema>;
+
+export const AiUsageRecordSchema = z.object({
+  ai_session_id: z.string().optional(),
+  completed_at: z.string().nullable().optional(),
+  completion_tokens: z.number().nullable().optional(),
+  cost_estimate: z.union([z.number(), z.string()]).nullable().optional(),
+  created_at: z.string().optional(),
+  currency: z.string().nullable().optional(),
+  fallback_used: z.boolean().nullable().optional(),
+  id: z.string().optional(),
+  latency_ms: z.number().nullable().optional(),
+  model: z.string(),
+  prompt_tokens: z.number().nullable().optional(),
+  provider: z.string(),
+  status: z.string(),
+  total_tokens: z.number().nullable().optional(),
+});
+export type AiUsageRecord = z.infer<typeof AiUsageRecordSchema>;
+
+export async function listAiProviders(): Promise<AiProvider[]> {
+  return requestJson("/api/v1/ai/providers", z.array(AiProviderSchema));
+}
+
+export async function getAiProviderHealth(provider: string): Promise<AiProvider> {
+  return requestJson(`/api/v1/ai/providers/${encodeURIComponent(provider)}/health`, AiProviderSchema);
+}
+
+export async function listAiSessions(
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { project_id?: string; provider?: string; status?: string; task_type?: string } = {},
+): Promise<Page<AiSession>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.project_id) params.set("project_id", filters.project_id);
+  if (filters.task_type) params.set("task_type", filters.task_type);
+  if (filters.status) params.set("status", filters.status);
+  if (filters.provider) params.set("provider", filters.provider);
+  return requestJson(`/api/v1/ai/sessions?${params.toString()}`, pageSchema(AiSessionSchema), {
+    organisationId,
+  });
+}
+
+export type AiSessionInput = {
+  authorised_to_send_externally?: boolean;
+  document_id?: string;
+  input: string;
+  model?: string;
+  project_id?: string;
+  provider?: string;
+  task_type: string;
+};
+
+export async function createAiSession(
+  input: AiSessionInput,
+  organisationId?: string,
+): Promise<AiSessionCreateResponse> {
+  const body: Record<string, unknown> = { input: input.input, task_type: input.task_type };
+  if (input.project_id) body.project_id = input.project_id;
+  if (input.document_id) body.document_id = input.document_id;
+  if (input.provider) body.provider = input.provider;
+  if (input.model) body.model = input.model;
+  if (input.authorised_to_send_externally !== undefined) {
+    body.authorised_to_send_externally = input.authorised_to_send_externally;
+  }
+  return requestJson("/api/v1/ai/sessions", AiSessionCreateResponseSchema, {
+    init: { method: "POST", ...jsonBody(body) },
+    organisationId,
+  });
+}
+
+export async function getAiSession(sessionId: string, organisationId?: string): Promise<AiSession> {
+  return requestJson(`/api/v1/ai/sessions/${encodeURIComponent(sessionId)}`, AiSessionSchema, {
+    organisationId,
+  });
+}
+
+export async function cancelAiSession(sessionId: string, organisationId?: string): Promise<AiSession> {
+  return requestJson(
+    `/api/v1/ai/sessions/${encodeURIComponent(sessionId)}/cancel`,
+    AiSessionSchema,
+    { init: { method: "POST", ...jsonBody({}) }, organisationId },
+  );
+}
+
+/**
+ * Usage/cost for one session (owner/admin only — a 403 is expected for
+ * other roles and the UI hides the usage section). Accepts both the
+ * page envelope and a bare array; the contract shows a bare array.
+ */
+export async function getAiSessionUsage(
+  sessionId: string,
+  organisationId?: string,
+): Promise<AiUsageRecord[]> {
+  const parsed = await requestJson(
+    `/api/v1/ai/sessions/${encodeURIComponent(sessionId)}/usage`,
+    z.union([pageSchema(AiUsageRecordSchema), z.array(AiUsageRecordSchema)]),
+    { organisationId },
+  );
+  return Array.isArray(parsed) ? parsed : parsed.items;
+}
+
+/** Convenience: analyse a document → 202 {ai_session_id}. The real
+ * backend (AnalyseDocumentRequest, extra="forbid") accepts only
+ * {document_id, project_id?, authorised_to_send_externally?} — there is
+ * no `task` field. */
+export async function analyseDocument(
+  documentId: string,
+  options: { authorised_to_send_externally?: boolean; project_id?: string } = {},
+  organisationId?: string,
+): Promise<AiSessionCreateResponse> {
+  const body: Record<string, unknown> = { document_id: documentId };
+  if (options.project_id) body.project_id = options.project_id;
+  if (options.authorised_to_send_externally !== undefined) {
+    body.authorised_to_send_externally = options.authorised_to_send_externally;
+  }
+  return requestJson("/api/v1/ai/analyse-document", AiSessionCreateResponseSchema, {
+    init: { method: "POST", ...jsonBody(body) },
+    organisationId,
+  });
+}
+
+/**
+ * Project-scoped extraction (API_SPECIFICATION §16):
+ * POST /projects/{id}/requirements/extract → 202 {ai_session_id}.
+ * Same extraction as /ai/analyse-document; the document must belong to
+ * the project (or to no project).
+ */
+export async function extractRequirements(
+  projectId: string,
+  documentId: string,
+  options: { authorised_to_send_externally?: boolean } = {},
+  organisationId?: string,
+): Promise<AiSessionCreateResponse> {
+  const body: Record<string, unknown> = { document_id: documentId };
+  if (options.authorised_to_send_externally !== undefined) {
+    body.authorised_to_send_externally = options.authorised_to_send_externally;
+  }
+  return requestJson(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/requirements/extract`,
+    AiSessionCreateResponseSchema,
+    { init: { method: "POST", ...jsonBody(body) }, organisationId },
+  );
+}
+
+/** Convenience: review requirements (advisory findings only) → 202. */
+export async function reviewRequirements(
+  projectId: string,
+  requirementIds?: string[],
+  organisationId?: string,
+): Promise<AiSessionCreateResponse> {
+  const body: Record<string, unknown> = { project_id: projectId };
+  if (requirementIds) body.requirement_ids = requirementIds;
+  return requestJson("/api/v1/ai/review-requirements", AiSessionCreateResponseSchema, {
+    init: { method: "POST", ...jsonBody(body) },
+    organisationId,
+  });
+}
+
+/** Convenience: explain an engineering issue → 202. */
+export async function explainIssue(
+  input: { description?: string; issue_id?: string; project_id: string },
+  organisationId?: string,
+): Promise<AiSessionCreateResponse> {
+  return requestJson("/api/v1/ai/explain-issue", AiSessionCreateResponseSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+// ------------------------------------------------------------ requirements
+// API_SPECIFICATION.md §16, DATABASE_SCHEMA.md §7.1.
+// requirement_status: draft | in_review | approved | implemented |
+// verified | rejected. `ai_extracted` requirements always need human
+// review; verify records verified_by/verified_at.
+export const RequirementSchema = z.object({
+  ai_extracted: z.boolean().optional(),
+  ai_session_id: z.string().nullable().optional(),
+  category: z.string().nullable().optional(),
+  /** Extraction confidence (0–1), only when the backend returns it. */
+  confidence: z.number().nullable().optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  id: z.string(),
+  organisation_id: z.string().optional(),
+  priority: z.string().nullable().optional(),
+  project_id: z.string(),
+  reference: z.string(),
+  source_document_id: z.string().nullable().optional(),
+  status: z.string(),
+  title: z.string(),
+  updated_at: z.string().optional(),
+  verified_at: z.string().nullable().optional(),
+  verified_by: z.string().nullable().optional(),
+});
+export type Requirement = z.infer<typeof RequirementSchema>;
+
+export type RequirementInput = {
+  category?: string;
+  description?: string;
+  priority?: string;
+  reference: string;
+  source_document_id?: string;
+  title: string;
+};
+
+/**
+ * Item routes are FLAT (/requirements/{id}) — only the collection and
+ * the extract endpoint are nested under the project (real backend,
+ * app/api/v1/requirements.py). The task contract's nested item routes
+ * do not exist; see the drift note in the final report.
+ */
+function requirementItemPath(requirementId: string): string {
+  return `/api/v1/requirements/${encodeURIComponent(requirementId)}`;
+}
+
+function requirementCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/requirements`;
+}
+
+export async function listRequirements(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { ai_extracted?: boolean; category?: string; search?: string; status?: string } = {},
+): Promise<Page<Requirement>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.status) params.set("status", filters.status);
+  if (filters.category) params.set("category", filters.category);
+  if (filters.ai_extracted !== undefined) params.set("ai_extracted", String(filters.ai_extracted));
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${requirementCollectionPath(projectId)}?${params.toString()}`, pageSchema(RequirementSchema), {
+    organisationId,
+  });
+}
+
+export async function createRequirement(
+  projectId: string,
+  input: RequirementInput,
+  organisationId?: string,
+): Promise<Requirement> {
+  return requestJson(requirementCollectionPath(projectId), RequirementSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getRequirement(
+  projectId: string,
+  requirementId: string,
+  organisationId?: string,
+): Promise<Requirement> {
+  return requestJson(requirementItemPath(requirementId), RequirementSchema, { organisationId });
+}
+
+export async function updateRequirement(
+  projectId: string,
+  requirementId: string,
+  patch: Partial<RequirementInput> & { status?: string },
+  organisationId?: string,
+): Promise<Requirement> {
+  return requestJson(requirementItemPath(requirementId), RequirementSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteRequirement(
+  projectId: string,
+  requirementId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(requirementItemPath(requirementId), z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+/** Mark verified — sets status=verified, verified_by/verified_at. */
+export async function verifyRequirement(
+  projectId: string,
+  requirementId: string,
+  note?: string,
+  organisationId?: string,
+): Promise<Requirement> {
+  return requestJson(`${requirementItemPath(requirementId)}/verify`, RequirementSchema, {
+    init: { method: "POST", ...jsonBody(note ? { note } : {}) },
+    organisationId,
+  });
+}
+
+/**
+ * Mark rejected — dedicated endpoint (a bare PATCH of status to
+ * "rejected" is a 400 on the real backend: "Use /verify or /reject").
+ * Records verified_by/verified_at like verify.
+ */
+export async function rejectRequirement(
+  projectId: string,
+  requirementId: string,
+  note?: string,
+  organisationId?: string,
+): Promise<Requirement> {
+  return requestJson(`${requirementItemPath(requirementId)}/reject`, RequirementSchema, {
+    init: { method: "POST", ...jsonBody(note ? { note } : {}) },
+    organisationId,
+  });
+}
+
+// ------------------------------------------------------- control sequences
+// API_SPECIFICATION.md §17, DATABASE_SCHEMA.md §7.2. SDS / SOO.
+// document_status: draft | in_review | approved | superseded | archived.
+//
+// DRIFT (real backend vs task contract): the task contract said
+// /projects/{id}/sequences, but the backend implements the spec §17
+// base /projects/{id}/control-sequences with FLAT item routes
+// /control-sequences/{id} (app/api/v1/control_sequences.py). This
+// client follows the real backend. There is also a dedicated draft
+// endpoint POST .../control-sequences/draft (see draftControlSequence)
+// — drafting is NOT a generic AI session in the real backend, and
+// local drafting is not offered for control logic: with no provider
+// configured the draft endpoint returns 422 provider_not_configured.
+export const ControlSequenceSchema = z.object({
+  ai_generated: z.boolean().optional(),
+  ai_session_id: z.string().nullable().optional(),
+  approved_at: z.string().nullable().optional(),
+  approved_by: z.string().nullable().optional(),
+  content: z.string(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  disclaimer: z.string().nullable().optional(),
+  id: z.string(),
+  organisation_id: z.string().optional(),
+  project_id: z.string(),
+  reference: z.string(),
+  sequence_type: z.string(),
+  source_document_id: z.string().nullable().optional(),
+  status: z.string(),
+  system_id: z.string().nullable().optional(),
+  title: z.string(),
+  unverified: z.boolean().optional(),
+  updated_at: z.string().optional(),
+  version: z.number(),
+});
+export type ControlSequence = z.infer<typeof ControlSequenceSchema>;
+
+export type ControlSequenceInput = {
+  content: string;
+  reference: string;
+  sequence_type: string;
+  source_document_id?: string;
+  system_id?: string;
+  title: string;
+};
+
+function sequenceCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/control-sequences`;
+}
+
+function sequenceItemPath(sequenceId: string): string {
+  return `/api/v1/control-sequences/${encodeURIComponent(sequenceId)}`;
+}
+
+/** Draft response: the §28 session fields plus the created sequence. */
+export const ControlSequenceDraftResponseSchema = AiSessionCreateResponseSchema.extend({
+  sequence: ControlSequenceSchema.optional(),
+});
+export type ControlSequenceDraftResponse = z.infer<typeof ControlSequenceDraftResponseSchema>;
+
+export type ControlSequenceDraftInput = {
+  authorised_to_send_externally?: boolean;
+  context?: string;
+  model?: string;
+  provider?: string;
+  reference: string;
+  sequence_type: string;
+  source_document_id?: string;
+  system_id?: string;
+  title: string;
+};
+
+/**
+ * AI draft: creates the sequence directly (ai_generated=true, status
+ * draft) and returns the session + the created sequence. No provider
+ * configured → 422 provider_not_configured (local drafting is not
+ * offered for control logic — the backend refuses rather than faking a
+ * draft).
+ */
+export async function draftControlSequence(
+  projectId: string,
+  input: ControlSequenceDraftInput,
+  organisationId?: string,
+): Promise<ControlSequenceDraftResponse> {
+  const body: Record<string, unknown> = {
+    reference: input.reference,
+    sequence_type: input.sequence_type,
+    title: input.title,
+  };
+  if (input.system_id) body.system_id = input.system_id;
+  if (input.source_document_id) body.source_document_id = input.source_document_id;
+  if (input.context) body.context = input.context;
+  if (input.provider) body.provider = input.provider;
+  if (input.model) body.model = input.model;
+  if (input.authorised_to_send_externally !== undefined) {
+    body.authorised_to_send_externally = input.authorised_to_send_externally;
+  }
+  return requestJson(
+    `${sequenceCollectionPath(projectId)}/draft`,
+    ControlSequenceDraftResponseSchema,
+    { init: { method: "POST", ...jsonBody(body) }, organisationId },
+  );
+}
+
+export async function listControlSequences(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { search?: string; sequence_type?: string; status?: string; system_id?: string } = {},
+): Promise<Page<ControlSequence>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.sequence_type) params.set("sequence_type", filters.sequence_type);
+  if (filters.status) params.set("status", filters.status);
+  if (filters.system_id) params.set("system_id", filters.system_id);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${sequenceCollectionPath(projectId)}?${params.toString()}`, pageSchema(ControlSequenceSchema), {
+    organisationId,
+  });
+}
+
+export async function createControlSequence(
+  projectId: string,
+  input: ControlSequenceInput,
+  organisationId?: string,
+): Promise<ControlSequence> {
+  return requestJson(sequenceCollectionPath(projectId), ControlSequenceSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getControlSequence(
+  projectId: string,
+  sequenceId: string,
+  organisationId?: string,
+): Promise<ControlSequence> {
+  return requestJson(sequenceItemPath(sequenceId), ControlSequenceSchema, { organisationId });
+}
+
+export async function updateControlSequence(
+  projectId: string,
+  sequenceId: string,
+  patch: { content?: string; title?: string },
+  organisationId?: string,
+): Promise<ControlSequence> {
+  return requestJson(sequenceItemPath(sequenceId), ControlSequenceSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteControlSequence(
+  projectId: string,
+  sequenceId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(sequenceItemPath(sequenceId), z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+/** Create the next version (copies content; old version is superseded on approval). */
+export async function createSequenceVersion(
+  projectId: string,
+  sequenceId: string,
+  organisationId?: string,
+): Promise<ControlSequence> {
+  return requestJson(`${sequenceItemPath(sequenceId)}/new-version`, ControlSequenceSchema, {
+    init: { method: "POST", ...jsonBody({}) },
+    organisationId,
+  });
+}
+
+/** Approve — a human action; sets status=approved, approved_by/approved_at. */
+export async function approveControlSequence(
+  projectId: string,
+  sequenceId: string,
+  note?: string,
+  organisationId?: string,
+): Promise<ControlSequence> {
+  return requestJson(`${sequenceItemPath(sequenceId)}/approve`, ControlSequenceSchema, {
+    init: { method: "POST", ...jsonBody(note ? { note } : {}) },
+    organisationId,
+  });
+}
+
+// ---------------------------------------------------------------------- HLC
+// API_SPECIFICATION.md §18, DATABASE_SCHEMA.md §7.3.
+// HLC = "High-level check / logic record" per DATABASE_SCHEMA §7.3 —
+// the exact expansion is still awaiting confirmation at the Phase 0
+// gate, so the UI says so and does not invent a different expansion.
+// issue_status: open | in_progress | resolved | verified | closed |
+// rejected.
+export const HlcRecordSchema = z.object({
+  check_type: z.string().nullable().optional(),
+  control_sequence_id: z.string().nullable().optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  id: z.string(),
+  io_point_ids: z.array(z.string()).optional(),
+  organisation_id: z.string().optional(),
+  project_id: z.string(),
+  reference: z.string(),
+  result: z.string().nullable().optional(),
+  status: z.string(),
+  title: z.string(),
+  updated_at: z.string().optional(),
+});
+export type HlcRecord = z.infer<typeof HlcRecordSchema>;
+
+export type HlcRecordInput = {
+  check_type?: string;
+  control_sequence_id?: string;
+  description?: string;
+  io_point_ids?: string[];
+  reference: string;
+  title: string;
+};
+
+/**
+ * Item routes are FLAT (/hlc/{id}) — only the collection is nested
+ * under the project (real backend, app/api/v1/hlc.py).
+ */
+function hlcCollectionPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/hlc`;
+}
+
+function hlcItemPath(hlcId: string): string {
+  return `/api/v1/hlc/${encodeURIComponent(hlcId)}`;
+}
+
+export async function listHlcRecords(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { check_type?: string; control_sequence_id?: string; search?: string; status?: string } = {},
+): Promise<Page<HlcRecord>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.status) params.set("status", filters.status);
+  if (filters.check_type) params.set("check_type", filters.check_type);
+  if (filters.control_sequence_id) params.set("control_sequence_id", filters.control_sequence_id);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`${hlcCollectionPath(projectId)}?${params.toString()}`, pageSchema(HlcRecordSchema), {
+    organisationId,
+  });
+}
+
+export async function createHlcRecord(
+  projectId: string,
+  input: HlcRecordInput,
+  organisationId?: string,
+): Promise<HlcRecord> {
+  return requestJson(hlcCollectionPath(projectId), HlcRecordSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function getHlcRecord(
+  projectId: string,
+  hlcId: string,
+  organisationId?: string,
+): Promise<HlcRecord> {
+  return requestJson(hlcItemPath(hlcId), HlcRecordSchema, { organisationId });
+}
+
+export async function updateHlcRecord(
+  projectId: string,
+  hlcId: string,
+  patch: { check_type?: string; control_sequence_id?: string | null; description?: string; io_point_ids?: string[]; result?: string | null; status?: string; title?: string },
+  organisationId?: string,
+): Promise<HlcRecord> {
+  return requestJson(hlcItemPath(hlcId), HlcRecordSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteHlcRecord(
+  projectId: string,
+  hlcId: string,
+  organisationId?: string,
+): Promise<void> {
+  await requestJson(hlcItemPath(hlcId), z.void(), {
+    init: { method: "DELETE" },
     organisationId,
   });
 }

@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 0 — Architecture |
-| **Version** | 0.1.0 (Phase 0) |
+| **Status** | Phase 3 — Implemented (backend, 2026-12-09; frontend is a sibling workstream — see `IMPLEMENTATION_STATUS.md`) |
+| **Version** | 0.2.0 (Phase 3) |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (product/stack), `DATABASE_SCHEMA.md` (`ai_sessions`, `ai_usage_records`), `API_SPECIFICATION.md` (§28 AI endpoints), `TENANT_SECURITY_DESIGN.md` (privacy, audit, isolation) |
 
 > **Two rules govern everything in this document:**
@@ -437,14 +437,22 @@ See `API_SPECIFICATION.md` §28 for the endpoint contract. This section states t
 
 ## 17. Phase 3 Implementation Notes
 
-Phase 3 is when the gateway is built (see `IMPLEMENTATION_ROADMAP.md`). Phase 0 decisions that Phase 3 must honour:
+Implemented 2026-12-09 (backend only; see `IMPLEMENTATION_STATUS.md` "Phase 3 — backend" for verification). The Phase 0 decisions were honoured as follows:
 
-- Implement `IAiProvider` exactly as §2 (all six methods, same names/signatures).
-- Build the orchestration service in the order in §4; do not build adapters before the gateway skeleton (gate, routing, usage) exists, or the gate will be retrofitted.
-- Fix the provider/model routing table and the approved fallback list in deployment config, and record them in the Phase 3 handover note (not in this document — this document states the rules, the config states the values).
-- Fix the disclaimer wording, the timeout/retry numbers, and the health-check interval in config, and record the values in the Phase 3 handover note.
-- Deliver the session API (`API_SPECIFICATION.md` §28) and the document-analysis / requirement-review flows, with the privacy gate tested before any external provider call is enabled in staging.
+- `IAiProvider` implemented exactly as §2 (all six async methods) in `apps/api/app/ai/base.py`, with two recorded deviations: IDs are canonical UUID **strings** (the codebase stores all ids as `String(36)`), and `AiRequest` required fields come first (the doc's sketch lists optional fields before required ones, which is invalid Python for a dataclass).
+- Orchestration service `AiOrchestrationService` (`apps/api/app/ai/gateway.py`) with the gate, routing, quota, retry, usage and health logic; adapters in `apps/api/app/ai/providers/` (OpenAI, Anthropic, Gemini, local — real HTTP via httpx; no new dependencies).
+- Routing table and fallback list are deployment config (all unset by default — the default provider/model is still an open question from Md; see the handover note in `IMPLEMENTATION_STATUS.md`). Per-task env overrides: `AI_ANALYSE_*`, `AI_STRUCTURED_*`, `AI_REVIEW_*`, `AI_EXPLAIN_*`; default `AI_DEFAULT_PROVIDER`/`AI_DEFAULT_MODEL`; approved fallback list `AI_FALLBACK_PROVIDERS` (empty by default = no fallback approved).
+- Disclaimer wording (fixed): "AI-generated engineering assistance. Verify before use. Do not deploy to live equipment."
+- Timeouts: 60s interactive / 180s document analysis / 10s health (`AI_GATEWAY_TIMEOUT_SECONDS` / `AI_DOCUMENT_TIMEOUT_SECONDS` / `AI_HEALTH_TIMEOUT_SECONDS`). Retry: transient errors only, max 3 attempts (`AI_MAX_ATTEMPTS`), exponential backoff base 1.0s + jitter (`AI_RETRY_BASE_SECONDS`). Health-check interval 300s (`AI_HEALTH_CHECK_INTERVAL_SECONDS`); a provider is healthy only after 2 consecutive successes (`AI_HEALTH_CONSECUTIVE_SUCCESSES_REQUIRED`).
+- Gate ordering nuance: the gate runs **after routing** (it depends on the routed provider being external) but still **before any provider call** — quota → route → gate → call. Phase 3 treats ALL AI tasks as confidential by default (the §7.2.3 non-confidential determination is not implemented — fail-closed).
+- Sessions run **inline** in Phase 3 (no Celery); `POST /ai/sessions` returns 202 with the session's final status. The privacy gate was tested with a spy asserting zero provider calls on 422, before any external provider call (none has been made — no keys exist in this VM).
+- Local extraction: with no provider configured, `analyse_document` uses deterministic local text parsing, labelled "local extraction, no AI provider" (`ai_generated: false`, no disclaimer) — never presented as AI output. SDS/SOO drafting has NO local fallback and refuses honestly (422 `provider_not_configured`) without a provider.
+- Anthropic health check is a minimal 1-token `messages` call (Anthropic has no list-models endpoint); OpenAI health is `GET /v1/models`, Gemini health is `GET /v1beta/models`.
+- Structured-output validation is Pydantic-based for the task flows (extraction/review); the generic `generate_structured_output` path validates against the caller-supplied JSON schema in the adapter but has no task Pydantic model — its result is returned as-is and labelled.
+- Provider HTTP clients are built with `trust_env=False` (see `app/ai/providers/_http.py`): the VM's egress-proxy env contains a `NO_PROXY` value with bracketed IPv6 entries (`[::1]`) that httpx cannot parse, which broke every adapter call at client construction. Provider calls must not depend on ambient proxy env; a deployment that needs an egress proxy must configure it explicitly (Phase 6).
+- Quota: 1000 AI calls/month/org by default (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), 403 `entitlement_required` when exceeded.
+- Session record additions vs `DATABASE_SCHEMA.md` §12.1: `result_json`, `fallback_used`, `prompt_template_version` (see that section's Phase 3 note).
 
 ---
 
-*End of AI_PROVIDER_ARCHITECTURE.md — Phase 0, 2026-12-09.*
+*End of AI_PROVIDER_ARCHITECTURE.md — Phase 3, 2026-12-09.*

@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { ApiError, API_BASE_URL, getAiHealth, getDashboardSummary, getHealth, getProjects } from "@/lib/api";
+import { ApiError, API_BASE_URL, getDashboardSummary, getHealth, getLegacyAiHealth, getProjects } from "@/lib/api";
 import { useRequireAuth } from "@/lib/auth";
 import { formatNumber } from "@/lib/utils";
 
@@ -19,7 +19,10 @@ export default function DashboardPage() {
   const auth = useRequireAuth();
   const orgId = auth.activeOrganisation?.id;
   const health = useQuery({ queryFn: getHealth, queryKey: ["health"] });
-  const aiHealth = useQuery({ queryFn: getAiHealth, queryKey: ["ai-health"] });
+  // Lenient health read: the gateway reports provider health as
+  // {status: "configured"|"not_configured"} in Phase 3, which the
+  // strict AiHealthSchema does not accept.
+  const aiHealth = useQuery({ queryFn: getLegacyAiHealth, queryKey: ["ai-health"] });
   const summaryQuery = useQuery({
     enabled: auth.isAuthenticated && Boolean(orgId),
     queryFn: () => getDashboardSummary(orgId),

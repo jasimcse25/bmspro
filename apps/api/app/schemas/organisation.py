@@ -29,6 +29,15 @@ class OrganisationUpdate(BaseModel):
     data_retention_days: int | None = None
 
 
+class AiConsentUpdate(BaseModel):
+    """Dedicated AI-consent body (Phase 3): the organisation-level
+    authorisation for sending content to external AI providers
+    (AI_PROVIDER_ARCHITECTURE §7.2). Owner/admin only."""
+
+    model_config = ConfigDict(extra="forbid")
+    ai_consent_external_providers: bool
+
+
 class OrganisationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str

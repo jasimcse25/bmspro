@@ -51,6 +51,45 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     google_api_key: str = ""
     local_ai_base_url: str = ""
+    local_ai_api_key: str = ""
+
+    # --- AI gateway routing (Phase 3, AI_PROVIDER_ARCHITECTURE §5) ---
+    # NO provider is hardcoded as the default anywhere in code: every
+    # routing value below defaults to "" (unset). With all of them unset
+    # the gateway reports not_configured and refuses AI work honestly.
+    # The default provider/model is still an open question for Md
+    # (FINAL_ARCHITECTURE §18 Q3); a deployment sets these in env.
+    # Per-task overrides win over the default; an explicit per-request
+    # provider/model preference wins over both (routing may still
+    # override it for task requirements / allowlist / health).
+    ai_default_provider: str = ""
+    ai_default_model: str = ""
+    ai_analyse_provider: str = ""
+    ai_analyse_model: str = ""
+    ai_structured_provider: str = ""
+    ai_structured_model: str = ""
+    ai_review_provider: str = ""
+    ai_review_model: str = ""
+    ai_explain_provider: str = ""
+    ai_explain_model: str = ""
+    # Approved fallback providers, comma-separated provider names
+    # (e.g. "anthropic,gemini"). Empty = no fallback is approved.
+    ai_fallback_providers: str = ""
+    # Per-organisation monthly AI call quota (usage rows per org per
+    # calendar month). Exceeding it returns 403 entitlement_required.
+    ai_monthly_call_quota_per_org: int = 1000
+    # Gateway timeouts / retry (AI_PROVIDER_ARCHITECTURE §9).
+    ai_gateway_timeout_seconds: int = 60
+    ai_document_timeout_seconds: int = 180
+    ai_health_timeout_seconds: int = 10
+    ai_max_attempts: int = 3  # total attempts per provider call, incl. the first
+    ai_retry_base_seconds: float = 1.0  # exponential back-off base + jitter
+    ai_health_check_interval_seconds: int = 300  # 5 minutes
+    ai_health_consecutive_successes_required: int = 2  # debounce flapping (§12)
+    ai_allow_repair_attempt: bool = True  # one re-prompt on structured-validation failure
+    # Optional JSON override of the built-in price table
+    # (app/ai/pricing.py); estimates only, never invoices.
+    ai_price_table_json: str = ""
 
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
 

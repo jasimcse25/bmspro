@@ -1030,6 +1030,30 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
       </p>
       {project.description && <p className="mt-2 text-sm text-slate-400">{project.description}</p>}
 
+      <div className="mt-6 grid gap-4 sm:grid-cols-3">
+        <Card>
+          <CardHeader><CardTitle>Requirements</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Extracted requirements, human review (verify / reject) and advisory AI review.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/requirements`}>Open requirements →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Control sequences — SDS / SOO</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>Sequences with versions, AI drafts (labelled DRAFT) and human approval.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/sequences`}>Open sequences →</Link>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>HLC records</CardTitle></CardHeader>
+          <CardContent className="text-sm text-slate-400">
+            <p>High-level check / logic records linked to sequences and IO points.</p>
+            <Link className="mt-2 inline-block text-sky-400 hover:underline" href={`/projects/${id}/hlc`}>Open HLC records →</Link>
+          </CardContent>
+        </Card>
+      </div>
+
       <div className="mt-6 grid gap-4 sm:grid-cols-4">
         {(Object.keys(counts).length > 0 ? Object.keys(counts) : ["AI", "AO", "DI", "DO"]).map((type) => (
           <Card key={type}><CardHeader><CardTitle className="text-sm font-medium text-slate-400">{type} points</CardTitle></CardHeader><CardContent><p className="text-3xl font-bold">{counts[type] ?? 0}</p></CardContent></Card>

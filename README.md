@@ -10,7 +10,14 @@ execution, Docker Compose and CI are still unverified — see
 done and the Phase 2 frontend is done (dashboard, entities, documents, IO
 import/export/validation, pagination envelope, httpOnly-cookie token storage)
 and verified locally against the same SQLite backend; Phase 2 as a whole is
-NOT marked complete — the coordinator finishes it.**
+NOT marked complete — the coordinator finishes it. Phase 3 backend is done
+(AI gateway with OpenAI/Anthropic/Gemini/local adapters, sessions API,
+document requirement extraction incl. a labelled local-parsing mode, SDS/SOO
+versioning + AI drafting, HLC, migration 0004 — 117 backend tests green,
+verified live against the same SQLite backend with a local stub endpoint;
+no live provider call has been made, no provider keys exist; the Phase 3
+frontend is a sibling workstream and Phase 3 as a whole is NOT marked
+complete — the coordinator finishes it).**
 
 ## What it is
 
@@ -95,7 +102,7 @@ npm install
 npm run dev                   # http://localhost:3000
 ```
 
-## What is real vs demo (Phase 2 — read this first)
+## What is real vs demo (Phase 3 — read this first)
 
 - **Real:** FastAPI app with health endpoints, real JWT auth (register /
   login / logout / refresh with rotation / me / switch-organisation, bcrypt,
@@ -107,9 +114,15 @@ npm run dev                   # http://localhost:3000
   download with SHA-256 duplicate detection (409 `duplicate_document`),
   IO CSV import/export/validation (CSV only — XLSX is not implemented),
   dashboard summary counts + recent activity, tenant-isolation
-  tests, AI gateway interface + provider skeletons, Alembic migrations 0001
-  + 0002 + 0003 (refresh tokens, invitations, audit, RLS policies, Phase 2
-  entities/documents), Next.js pages with real login, auth context,
+  tests, **AI gateway (OpenAI/Anthropic/Gemini/local adapters over httpx,
+  task-based routing from env config, privacy gate, retry + fallback, usage
+  + cost estimates), AI sessions API (inline execution), document requirement
+  extraction (provider mode + labelled local-parsing mode), requirements
+  CRUD + verify/reject, control-sequence CRUD + versioning + AI drafting +
+  approve, HLC CRUD with IO-point links, per-org monthly AI quota
+  (1000/month/org) and org AI consent endpoint**, Alembic migrations 0001
+  + 0002 + 0003 + 0004 (refresh tokens, invitations, audit, RLS policies, Phase 2
+  entities/documents, Phase 3 AI/requirements/sequences/HLC), Next.js pages with real login, auth context,
   protected routes, organisation switcher and live dashboard/project/
   document/IO/settings data, typed Zod API client with the pagination
   envelope, Vitest + Playwright smoke + live tests, CI workflow (incl. a
@@ -120,10 +133,15 @@ npm run dev                   # http://localhost:3000
   The landing page is marketing copy, not data.
 - **Not implemented yet (honest placeholders):** XLSX IO import (CSV only),
   password reset and account lockout, refresh-token-family reuse detection,
-  `FORCE RLS` for the application role (Phase 6 hardening).
+  `FORCE RLS` for the application role (Phase 6 hardening), binary-document
+  (PDF/DOCX) text extraction for AI analysis — a binary document returns
+  422 `no_extractable_text` instead of being silently skipped.
 - **Not configured:** no AI provider credentials are set; `/api/v1/ai/health`
-  honestly reports all providers as `not_configured`, and provider adapters
-  raise `NotConfiguredError` instead of making calls.
+  honestly reports all providers as `not_configured` (with a configured
+  local adapter it reports `local: configured`), and provider adapters
+  raise `NotConfiguredError` instead of making calls. No default provider
+  is hardcoded — the default provider/model is still an open question from
+  Md; all routing env vars default to empty.
 - **Token storage:** access + refresh tokens are stored in httpOnly cookies
   (`bmspro_access` / `bmspro_refresh`) set by the Next.js API proxy
   (`apps/web/app/api/proxy/[...path]/route.ts`); the browser never holds a

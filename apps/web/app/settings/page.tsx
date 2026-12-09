@@ -1,6 +1,7 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -165,6 +166,13 @@ export default function SettingsPage() {
                 <input checked={aiConsent} disabled={!canEditOrg} onChange={(e) => setAiConsent(e.target.checked)} type="checkbox" />
                 Allow sending content to external AI providers (privacy gate)
               </label>
+              <p className="text-xs text-slate-500">
+                When off, the AI gateway refuses any request that would send document or project
+                content to an external provider (422 — no provider call is made) unless the user
+                authorises that single request. Local extraction (no AI provider) is not affected.
+                See the <Link className="text-sky-400 hover:underline" href="/ai">AI Gateway</Link> page
+                for provider health and usage.
+              </p>
               <div className="space-y-2">
                 <label className="text-sm font-medium" htmlFor="org-retention">Data retention (days, blank = platform default)</label>
                 <Input disabled={!canEditOrg} id="org-retention" inputMode="numeric" onChange={(e) => setRetention(e.target.value)} value={retention} />

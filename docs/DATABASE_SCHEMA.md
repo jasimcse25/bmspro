@@ -457,6 +457,8 @@ The IO point list. Each point belongs to a controller (where known) and to equip
 **Constraints:** `UNIQUE (project_id, reference)` where `deleted_at IS NULL`.
 **Indexes:** `idx_requirements_org (organisation_id)`, `idx_requirements_project (project_id)`, `idx_requirements_project_status (project_id, status)`, `idx_requirements_source_doc (source_document_id)`.
 
+**Phase 3 implementation (migration 0004, 2026-12-09):** table created as specified. References are auto-assigned sequentially per project (`REQ-001`, `REQ-002`, …) by the extraction task — one base number is computed, then incremented in memory per item (see `app/ai/tasks.py::_create_requirement_rows`); querying the next reference per item would return the same value for every row because unflushed rows are invisible to the query, and the insert then violates the unique index — that bug was found live and fixed. The partial unique index is declared in the SQLAlchemy model (`__table_args__`) as well as in the migration, so `create_all`-based tests enforce it too.
+
 ### 7.2 `control_sequences`
 
 SDS (Sequence Description) / SOO (Sequence of Operation) records. One row per sequence (per version — see `version`).
@@ -484,9 +486,13 @@ SDS (Sequence Description) / SOO (Sequence of Operation) records. One row per se
 **Constraints:** `UNIQUE (project_id, reference, version)` where `deleted_at IS NULL`.
 **Indexes:** `idx_sequences_org (organisation_id)`, `idx_sequences_project (project_id)`, `idx_sequences_project_ref (project_id, reference, version DESC)`.
 
+**Phase 3 implementation (migration 0004, 2026-12-09):** table created as specified. The partial unique index is declared in the SQLAlchemy model as well as in the migration. New versions are created explicitly (`POST /control-sequences/{id}/new-version` copies content, version = max+1, status `draft`); approving a version supersedes other approved versions of the same reference.
+
 ### 7.3 `hlc_records`
 
 HLC records. (Confirm the exact expansion of "HLC" at the Phase 0 gate — see `FINAL_ARCHITECTURE.md` §18, question 4. In this schema HLC is a high-level check/logic record linked to a control sequence and to IO points; if the gate revises the meaning, this table's columns are revised by migration before Phase 3, not by silent reinterpretation.)
+
+**Phase 3 note:** the exact expansion of "HLC" is STILL unconfirmed by Md as of 2026-12-09. The table was implemented exactly as specified here (high-level check/logic record) in migration 0004; it needs Md's confirmation — see `IMPLEMENTATION_STATUS.md` (Phase 3 — backend).
 
 | Column | Type | Constraints / Notes |
 |---|---|---|
@@ -515,6 +521,8 @@ HLC records. (Confirm the exact expansion of "HLC" at the Phase 0 gate — see `
 | `created_at` | TIMESTAMPTZ | `NOT NULL DEFAULT now()` |
 
 PK: `(hlc_record_id, io_point_id)`. No `organisation_id` on the link table — scoping is via the joined parents; queries must join through `hlc_records` and filter by its `organisation_id`.
+
+**Phase 3 implementation (migration 0004, 2026-12-09):** `hlc_records` and `hlc_io_points` created as specified; the partial unique index on `hlc_records` is declared in the SQLAlchemy model as well as in the migration.
 
 ---
 
@@ -831,6 +839,8 @@ One row per AI task/session initiated by a user (document analysis, requirement 
 
 **Indexes:** `idx_ai_sessions_org (organisation_id)`, `idx_ai_sessions_project (project_id)`, `idx_ai_sessions_user (user_id)`, `idx_ai_sessions_org_created (organisation_id, created_at DESC)`.
 
+**Phase 3 implementation (migration 0004, 2026-12-09):** table created as specified, with three additions to this section — `result_json` (JSON, NULL — the session's structured result / extraction payload), `fallback_used` (BOOLEAN, `NOT NULL DEFAULT FALSE` — TRUE when an approved fallback provider completed the call), and `prompt_template_version` (TEXT, NULL — e.g. `extraction/v1`; the template version actually used). All three are needed by the gateway's retry/fallback and audit behaviour in `AI_PROVIDER_ARCHITECTURE.md` §17. No `deleted_at` — sessions are never soft-deleted.
+
 ### 12.2 `ai_usage_records`
 
 One row per provider call within a session (a session may retry or fall back, producing multiple usage rows).
@@ -853,6 +863,8 @@ One row per provider call within a session (a session may retry or fall back, pr
 | `created_by` | UUID → `users(id)` | NULL |
 
 **Indexes:** `idx_ai_usage_org (organisation_id)`, `idx_ai_usage_session (ai_session_id)`, `idx_ai_usage_org_created (organisation_id, created_at DESC)` (cost reporting query path). No `updated_at`/`deleted_at` — usage rows are immutable.
+
+**Phase 3 implementation (migration 0004, 2026-12-09):** table created as specified. One usage row is written per provider attempt (success / failed / fallback / cancelled), including the gate-blocked and quota-blocked cases only when a provider call was actually attempted — refusals before any call (privacy gate, quota, not-configured) write no usage row, because no provider call happened. `cost_estimate` is an estimate from the gateway's price table (USD), NULL when the provider/model price is unknown; the local provider records `0.0`.
 
 ---
 
@@ -997,6 +1009,45 @@ validity is enforced in application code); the `UNIQUE (project_id,
 code)` (buildings) and `UNIQUE (project_id, tag)` (equipment)
 constraints from the Phase 0 schema are not created — uniqueness is
 enforced in application code where the API requires it.
+
+### 15.3 Phase 3 implementation — migration 0004 (`0004_phase3_ai_requirements_sequences_hlc`, 2026-12-09)
+
+Migration 0004 is the Phase 3 migration. It is linear (`0003` →
+`0004`, reversible `downgrade()` implemented) and verified against
+SQLite only — **RLS execution against Postgres 16 is NOT verified**
+(no Postgres in the dev VM; see `IMPLEMENTATION_STATUS.md`).
+
+New tables (all UUID PKs, `created_at`/`updated_at`, `created_by`,
+`deleted_at` soft-delete unless noted):
+
+| Table | Purpose | Key columns |
+|---|---|---|
+| `ai_sessions` | One row per AI task/session (audit + cost anchor) | `organisation_id`, `project_id`, `user_id`, `task_type`, `provider`, `model`, `status`, `result_json`, `fallback_used`, `prompt_template_version`, `authorised_to_send_externally`, `error_message`; no soft-delete |
+| `ai_usage_records` | One row per provider call attempt | `organisation_id`, `ai_session_id`, `provider`, `model`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `cost_estimate` NUMERIC(19,6), `currency`, `latency_ms`, `status`; immutable (no `updated_at`/`deleted_at`) |
+| `requirements` | Requirements (manual or AI-extracted) | `organisation_id`, `project_id`, `source_document_id`, `reference`, `title`, `category`, `priority`, `status`, `ai_extracted`, `ai_session_id`, `verified_by`, `verified_at` |
+| `control_sequences` | SDS/SOO records, one row per version | `organisation_id`, `project_id`, `system_id`, `reference`, `sequence_type`, `version`, `content`, `status`, `source_document_id`, `ai_generated`, `ai_session_id`, `approved_by`, `approved_at` |
+| `hlc_records` | High-level check/logic records | `organisation_id`, `project_id`, `control_sequence_id`, `reference`, `title`, `check_type`, `status`, `result` |
+| `hlc_io_points` | Link table HLC ↔ IO points | `hlc_record_id`, `io_point_id` (composite PK); no `organisation_id` — scoped via parent |
+
+Creation order in the migration is `ai_sessions` first — `requirements`
+and `control_sequences` have FKs to it, and Postgres requires the
+referenced table to exist. Partial unique indexes (`deleted_at IS NULL`)
+are created in the migration AND declared in the SQLAlchemy models, so
+`create_all`-based tests enforce them too: `requirements
+(project_id, reference)`, `control_sequences (project_id, reference,
+version)`, `hlc_records (project_id, reference)`.
+
+RLS enabled in 0004 (Postgres only; the SQL is skipped on SQLite) on:
+`ai_sessions`, `ai_usage_records`, `requirements`, `control_sequences`,
+`hlc_records` (one tenant policy each, same shape as 0002) and
+`hlc_io_points` (scoped transitively via a join to `hlc_records`).
+`FORCE RLS` is deliberately NOT enabled, same reason as 0002/0003.
+
+No org AI quota fields were added in 0004 — the quota is config-only
+(`AI_MONTHLY_CALL_QUOTA_PER_ORG`, default 1000/month/org), enforced in
+the gateway by counting `ai_usage_records` in the current UTC month.
+`organisations.ai_consent_external_providers` already existed (Phase 1
+schema) and is exposed via the org settings API in Phase 3.
 
 ---
 
