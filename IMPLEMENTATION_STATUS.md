@@ -348,9 +348,14 @@ says otherwise. Nothing was faked. Nothing was pushed to GitHub.
 - The settings-page invite + role-change UI paths were implemented against
   the live API but are **not** covered by a Playwright test (API-tested
   only); the documents page is still demo data (Phase 2 API).
-- **Nothing was pushed to GitHub in Phase 1.** The local git repository
-  has no commits yet (the Phase 0 files were delivered as a working tree);
-  no push was attempted.
+- **Phase 1 was pushed to GitHub by the parent agent on 2026-12-09**
+  (snapshot commit `a0f238726fbc19578f58a4ec425929383a2b1811`, 114 files,
+  `.github/workflows/ci.yml` excluded — it still cannot be pushed via the
+  API). Verified on GitHub: migration `0002`, `lib/auth.tsx`,
+  Playwright config/specs, `IMPLEMENTATION_STATUS.md` all present at that
+  commit. Parent independently re-verified before pushing: backend pytest
+  **38 passed**, Alembic 0001→0002 clean, frontend `tsc --noEmit` clean,
+  Vitest **25/25**.
 
 ## Phase 2 — NOT STARTED
 
