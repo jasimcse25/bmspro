@@ -801,3 +801,13 @@ workers and reconciled here. Phase 2 is complete against roadmap §4.
 Planned: AI Gateway, document/requirement extraction, SDS/SOO, HLC
 (`docs/IMPLEMENTATION_ROADMAP.md` §5). Phase 3 starts only after the
 Phase 2 review passes. Nothing in Phase 3 has been built.
+
+## Published to GitHub — Phase 2 (2026-12-09)
+
+- **Phase 2 snapshot commit:** `fafed843630ce1fd7f04d14fefc2ed200f440117`
+  (149 files, `.github/workflows/ci.yml` excluded — API 403 for workflow
+  files, as in Phases 0–1). Verified on GitHub: migration `0003`,
+  httpOnly-cookie proxy route, `IMPLEMENTATION_STATUS.md` present at that
+  commit. Parent independently re-verified before pushing: backend pytest
+  **62 passed**, Alembic head `0003`, frontend `tsc --noEmit` clean,
+  Vitest **37/37**.
