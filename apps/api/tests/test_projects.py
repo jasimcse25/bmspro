@@ -17,7 +17,7 @@ def test_projects_crud_and_tenant_isolation(client, user_a, user_b):
     assert project["organisation_id"] == org_a["id"]
 
     # T-01: org B lists only its own (empty) projects.
-    assert client.get("/api/v1/projects", headers=auth_headers(tok_b)).json() == []
+    assert client.get("/api/v1/projects", headers=auth_headers(tok_b)).json()["items"] == []
     # T-02/T-03: org B direct GET/PATCH/DELETE on org A's project -> 404.
     assert client.get(f"/api/v1/projects/{project['id']}", headers=auth_headers(tok_b)).status_code == 404
     assert client.patch(f"/api/v1/projects/{project['id']}", json={"name": "Hijacked"},
@@ -41,8 +41,8 @@ def test_projects_crud_and_tenant_isolation(client, user_a, user_b):
                        json={"name": "Dup", "tag": "SAT-01", "point_type": "AI"},
                        headers=auth_headers(tok_a)).status_code == 409
     assert client.get(f"/api/v1/io-points/{point['id']}", headers=auth_headers(tok_b)).status_code == 404
-    assert client.get("/api/v1/io-points", headers=auth_headers(tok_b)).json() == []
-    assert len(client.get(f"/api/v1/projects/{project['id']}/io-points", headers=auth_headers(tok_a)).json()) == 1
+    assert client.get("/api/v1/io-points", headers=auth_headers(tok_b)).json()["items"] == []
+    assert client.get(f"/api/v1/projects/{project['id']}/io-points", headers=auth_headers(tok_a)).json()["total_items"] == 1
 
     # T-04: org B cannot create an IO point under org A's project.
     assert client.post(f"/api/v1/projects/{project['id']}/io-points",
@@ -51,7 +51,7 @@ def test_projects_crud_and_tenant_isolation(client, user_a, user_b):
     # Soft-delete: point then project disappear from lists but the project
     # id still 404s for everyone.
     assert client.delete(f"/api/v1/io-points/{point['id']}", headers=auth_headers(tok_a)).status_code == 204
-    assert client.get(f"/api/v1/projects/{project['id']}/io-points", headers=auth_headers(tok_a)).json() == []
+    assert client.get(f"/api/v1/projects/{project['id']}/io-points", headers=auth_headers(tok_a)).json()["items"] == []
     assert client.delete(f"/api/v1/projects/{project['id']}", headers=auth_headers(tok_a)).status_code == 204
     assert client.get(f"/api/v1/projects/{project['id']}", headers=auth_headers(tok_a)).status_code == 404
 
@@ -80,7 +80,7 @@ def test_search_is_tenant_scoped(client, user_a, user_b):
     # T-15: search in org A never returns org B records.
     _project(client, user_a["access_token"], name="Secret Tower")
     _project(client, user_b["access_token"], name="Secret Tower")
-    mine = client.get("/api/v1/projects?search=Secret", headers=auth_headers(user_a["access_token"])).json()
+    mine = client.get("/api/v1/projects?search=Secret", headers=auth_headers(user_a["access_token"])).json()["items"]
     assert len(mine) == 1 and mine[0]["organisation_id"] == user_a["organisations"][0]["id"]
 
 

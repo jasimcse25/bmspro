@@ -230,10 +230,13 @@ Decisions closing the open items in §§5.1–5.2:
   bcrypt is the verified Phase 1 choice (`app/core/security.py`).
 - **Password policy:** minimum 10 characters (enforced on register).
   Breached-password check: not implemented. **Lockout/throttling after
-  failed logins: not implemented** (no limiter runs in Phase 1) — a
-  Phase 2 item with the rate limits; the login error is identical for
-  unknown email / wrong password so the endpoint does not enable
-  enumeration.
+  failed logins: implemented in Phase 2 (2026-12-09) as rate limits,
+  not as account lockout** — login: 5 attempts/minute per IP and per
+  account (email); register: 10/hour per IP; exceeding returns `429
+  rate_limited` with a `Retry-After` header (see `API_SPECIFICATION.md`
+  §33). The limiter is in-memory and per-process only (Redis-backed
+  limiting is a Phase 6 item). The login error is identical for unknown
+  email / wrong password so the endpoint does not enable enumeration.
 - **Access tokens:** JWT, 15 minutes, HS256, claims `sub`, `org_id`,
   `type="access"`, `iat`, `exp`, `jti`. Signed with `SECRET_KEY` from the
   environment (placeholder `change-me-in-production` in `.env.example` —
@@ -245,22 +248,31 @@ Decisions closing the open items in §§5.1–5.2:
   implemented (Phase 6 hardening).
 - **Password reset:** not implemented in Phase 1 (no email sending exists
   yet). No reset endpoint is exposed.
-- **Web sessions / token storage — KNOWN DEVIATION from §5.2:** §5.2 says
-  "No token material in `localStorage`" and prefers `HttpOnly` cookies.
-  Phase 1 stores the access + refresh tokens in `localStorage`
-  (`apps/web/lib/tokens.ts`, keys `bmspro.access_token` /
-  `bmspro.refresh_token`) because the frontend talks directly to the
-  FastAPI backend and no Next.js API proxy exists yet. This is recorded
-  here and in `IMPLEMENTATION_STATUS.md` as a known deviation, with the
-  compensating controls (15-minute access tokens, rotating refresh
-  tokens, revocation on logout) and the fix (httpOnly-cookie proxy via
-  Next.js route handlers) assigned to Phase 2 hardening. Do not claim
-  Phase 1 token storage is httpOnly.
+- **Web sessions / token storage — Phase 1 deviation, FIXED in Phase 2
+  (2026-12-09):** §5.2 says "No token material in `localStorage`" and
+  prefers `HttpOnly` cookies. Phase 1 stored the access + refresh tokens
+  in `localStorage` (`apps/web/lib/tokens.ts`, keys `bmspro.access_token` /
+  `bmspro.refresh_token`) because the frontend talked directly to the
+  FastAPI backend and no Next.js API proxy existed yet. Phase 2 removes
+  that deviation: the browser talks to FastAPI only through Next.js route
+  handlers (`apps/web/app/api/proxy/[...path]/route.ts`), which store the
+  tokens as httpOnly cookies (`bmspro_access`, 15 minutes; `bmspro_refresh`,
+  7 days — matching the backend lifetimes), `Secure` in production,
+  `SameSite=Lax`, `Path=/`, strip the token fields from every JSON
+  response the browser sees, and forward the cookie-stored access token
+  as a `Bearer` header to FastAPI. `lib/tokens.ts` is deleted; no token
+  material reaches JavaScript or `localStorage`. Verified live (see
+  `IMPLEMENTATION_STATUS.md`): proxied login returns no `access_token` /
+  `refresh_token` in its body, both cookies carry the `HttpOnly` flag,
+  and `/auth/me` through the proxy succeeds with cookies alone.
 - **Protected-route guard:** the frontend redirects unauthenticated users
   to `/login` client-side (`lib/auth.tsx::useRequireAuth`). That is a UX
   guard only; the security boundary is the backend (401 on every
-  unauthenticated tenant request). Pages may briefly show a "Checking
-  sign-in…" state while `/me` loads; they show no data in that window.
+  unauthenticated tenant request). With httpOnly cookies the browser
+  cannot read a token, so the guard probes the session by calling
+  `GET /api/v1/auth/me` through the proxy — a 401 is the normal "not
+  signed in" outcome. Pages may briefly show a "Checking sign-in…"
+  state while `/me` loads; they show no data in that window.
 
 ### 5.4 Authorisation flow (per request)
 
@@ -423,7 +435,7 @@ Phase 0 states the outline only; a full runbook is a Phase 6 deliverable.
 |---|---|
 | Phase 0 | This document; threat model; RBAC matrix; RLS design; isolation test plan (§9). **Gate:** approval before Phase 1. |
 | Phase 1 | JWT auth, RBAC enforcement, `organisation_id` filtering everywhere, RLS enabled, isolation suite green, interim header disabled outside dev, secrets via env/secret store. **Phase 1 outcome (2026-12-09):** JWT auth + RBAC + filtering + RLS policies (migration 0002) are implemented and the HTTP isolation tests are green (38 backend tests); the interim header is removed (not merely disabled). **Not met in full:** RLS *execution* (T-11/T-12) is not verified — no Postgres in the dev VM, so the RLS tests assert migration SQL/linearity only; `docker compose up` was never run (no Docker in the VM); rate limits on auth endpoints are deferred to Phase 2. See `IMPLEMENTATION_STATUS.md` for the exact evidence and the carry-over items. |
-| Phase 2 | Upload validation, export scoping, audit for document/download events, rate limits on auth. |
+| Phase 2 | Upload validation, export scoping, audit for document/download events, rate limits on auth. **Phase 2 backend outcome (2026-12-09):** MIME allowlist + 25 MB limit on uploads, SHA-256 duplicate detection scoped per organisation, export contains only the active organisation's rows (tested, T-17), audit writes for document upload/download/revision/delete, IO import/export and all entity mutations, rate limits on login/register (429 tested). RLS *execution* (T-11/T-12) still not verified — no Postgres in the dev VM; the RLS tests assert migration SQL/linearity only. |
 | Phase 3 | AI privacy gate enforced and tested; AI sessions/audit; no provider call without authorisation. |
 | Phase 4 | Offline-tool file validation; no live network path introduced without a security review. |
 | Phase 5 | Siemens/Desigo workspaces scoped like any other module; no integration claim without verification. |

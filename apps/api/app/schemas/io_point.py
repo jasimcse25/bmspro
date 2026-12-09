@@ -42,6 +42,9 @@ class IoPointRead(BaseModel):
     id: str
     organisation_id: str
     project_id: str
+    controller_id: str | None = None
+    equipment_id: str | None = None
+    system_id: str | None = None
     name: str
     tag: str | None = None
     point_type: str

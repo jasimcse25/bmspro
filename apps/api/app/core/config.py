@@ -30,6 +30,21 @@ class Settings(BaseSettings):
     password_min_length: int = 10
     jwt_algorithm: str = "HS256"
 
+    # --- Rate limits (Phase 2, TENANT_SECURITY_DESIGN §5.3) ---
+    # Login: 5 attempts/minute per IP and per account (email).
+    # Register: 10 attempts/hour per IP. In-memory limiter (per-process
+    # only); Redis-backed limiting is a Phase 6 item.
+    login_rate_limit_per_minute: int = 5
+    register_rate_limit_per_hour: int = 10
+
+    # --- Document storage (Phase 2) ---
+    # Local filesystem storage. The storage interface (app/core/storage.py)
+    # is designed so an S3 implementation can replace it in Phase 6;
+    # S3 is NOT live in Phase 2. Uploaded files are never committed:
+    # `storage/` is in .gitignore.
+    storage_path: str = "./storage"
+    max_upload_mb: int = 25
+
     # AI providers — empty means "not configured"; the gateway reports that
     # honestly and never makes a real call without credentials.
     openai_api_key: str = ""

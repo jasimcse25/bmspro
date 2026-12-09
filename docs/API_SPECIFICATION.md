@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 1 — Auth implemented (see §6); the rest of this spec is unchanged from Phase 0 |
-| **Version** | 0.2.0 (Phase 1) |
+| **Status** | Phase 2 backend — auth rate limits implemented (§33), pagination envelope live (§3), dashboard/documents/IO import-export implemented (§§9, 14, 15, 31); the rest of this spec is unchanged from Phase 1 |
+| **Version** | 0.3.0 (Phase 2 backend) |
 | **API version** | `/api/v1/` |
 | **Backend** | FastAPI 0.115+, Pydantic 2.9+ (see `FINAL_ARCHITECTURE.md` §3) |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (stack, modules), `DATABASE_SCHEMA.md` (entities), `TENANT_SECURITY_DESIGN.md` (auth, RBAC, RLS), `AI_PROVIDER_ARCHITECTURE.md` (AI endpoints) |
@@ -142,10 +142,10 @@ GET /api/v1/projects?page=2&page_size=20
 
 | Parameter | Default | Constraints |
 |---|---|---|
-| `page` | `1` | `>= 1` |
-| `page_size` | `20` | `1–100`; values above 100 are clamped to 100 (not an error) |
+| `page` | `1` | `>= 1`; anything else returns `400 validation_error` |
+| `page_size` | `20` | `1–100`; values outside the range return `400 validation_error` (Phase 2: a `page_size` above 100 is an error, not clamped — the Phase 0/1 "clamped to 100" text is superseded) |
 
-**List envelope (fixed contract — Phase 1 deviation, see below):**
+**List envelope (fixed contract — live since Phase 2, 2026-12-09):**
 
 ```json
 {
@@ -157,16 +157,17 @@ GET /api/v1/projects?page=2&page_size=20
 }
 ```
 
-> **Phase 1 deviation (2026-12-09):** list endpoints currently return a **bare
-> JSON array**, not the envelope above. The envelope is the contract this
-> document states, but Phase 1 shipped bare arrays (matching the Phase 0
-> frontend client) and the frontend's Zod schemas validate arrays. Moving
-> list responses to the envelope is deferred work — it is a breaking change
-> for the Phase 1 frontend and must land with a client update, not silently.
-> Recorded here and in `IMPLEMENTATION_STATUS.md`, per the roadmap's
-> "docs follow code" rule.
+> **Phase 2 change (2026-12-09):** ALL list endpoints now return the
+> envelope above (projects, IO points, buildings, systems, equipment,
+> controllers, documents, organisations, memberships, invitations,
+> audit). This is a breaking change for the Phase 1 frontend, which
+> validated bare arrays — the frontend client must be updated to the
+> envelope (Phase 2 frontend work). The Phase 1 deviation note below
+> no longer applies.
 
-Cursor pagination (for high-volume lists such as `trend_series` and `audit_records` where it is specified) uses `cursor` (opaque, from the previous response's `next_cursor`) and `limit` (`1–100`, default `50`):
+Cursor pagination (for high-volume lists such as `trend_series` where
+it is specified) uses `cursor` (opaque, from the previous response's
+`next_cursor`) and `limit` (`1–100`, default `50`):
 
 ```json
 {
@@ -261,7 +262,9 @@ Validation errors return `400` in this API (not `422`); FastAPI's default `422` 
 | `/api/v1/auth/refresh` | POST | Refresh token | `{refresh_token}` | `200 {access_token, refresh_token, …}` (new pair; the presented token is revoked) | any |
 | `/api/v1/auth/switch-organisation` | POST | JWT | `{organisation_id}` | `200` fresh token pair scoped to that organisation (all prior refresh tokens revoked). `403` when the caller is not a member. | any member of the target org |
 
-\* Password rules, lockout, and session handling are specified in `TENANT_SECURITY_DESIGN.md` §5. **Not implemented in Phase 1:** account lockout/throttling after failed logins, password reset, and refresh-token-family reuse detection — all recorded in `IMPLEMENTATION_STATUS.md` as known gaps for later phases.
+\* Password rules, lockout, and session handling are specified in `TENANT_SECURITY_DESIGN.md` §5. **Phase 2 (2026-12-09): rate limits are now implemented** — login 5 attempts/minute per IP and per account (email), register 10/hour per IP; exceeding returns `429 rate_limited` with a `Retry-After` header (see §33). Account lockout beyond the rate limit, password reset, and refresh-token-family reuse detection are still not implemented — recorded in `IMPLEMENTATION_STATUS.md` as known gaps for later phases.
+
+**Dashboard (Phase 2):** `GET /api/v1/dashboard/summary` (JWT; any member) returns `{projects_count, documents_count, io_points_count, buildings_count, systems_count, equipment_count, controllers_count, recent_activity: [{id, action, resource_type, resource_id, user_id, created_at}]}` — counts scoped to the active organisation, recent activity = latest 10 audit records.
 
 ---
 
@@ -405,6 +408,18 @@ Base: `/api/v1/projects/{project_id}/controllers`.
 
 > `network_address` is informational only in the MVP. No endpoint uses it to open a live connection.
 
+> **Phase 2 implementation (2026-12-09, backend):** §§10–13 are
+> implemented. Differences from the tables above: collection routes are
+> nested under the project (`/projects/{project_id}/buildings`, …) but
+> item routes are flat (`/buildings/{building_id}`,
+> `/systems/{system_id}`, `/equipment/{equipment_id}`,
+> `/controllers/{controller_id}`); every list returns the §3
+> pagination envelope; controllers carry `building_id` and require at
+> least one of `building_id` / `system_id` / `equipment_id`; equipment
+> requires `system_id`; all four resources carry `code`, `description`
+> and `metadata`. Parent ids are validated against the same project and
+> organisation (a parent from another project/org returns `404`).
+
 ---
 
 ## 14. IO Points
@@ -415,12 +430,17 @@ Base: `/api/v1/projects/{project_id}/io-points`.
 |---|---|---|---|
 | `…/io-points` | GET | JWT; any member | List. Filters: `controller_id`, `equipment_id`, `system_id`, `point_type`, `is_critical`, `search` (tag/name). Sort: `tag`, `name`, `created_at`. Page-based (TanStack Table in the frontend). |
 | `…/io-points` | POST | JWT; `owner`, `admin`, `engineer` | Create one point. Body: `{name, tag, point_type, controller_id?, equipment_id?, system_id?, signal_type?, engineering_unit?, description?, is_critical?}`. `201`. |
-| `…/io-points/import` | POST | JWT; `owner`, `admin`, `engineer` | Bulk import from CSV/Excel (multipart file). Returns `{created, skipped, errors[]}`. Per-row validation; duplicate `tag` within the project is an error row, not a whole-file failure. (Phase 2.) |
-| `…/io-points/export` | GET | JWT; any member | Export the point list as CSV (or XLSX per `?format=`). File download; audited. (Phase 2.) |
+| `/api/v1/io-points/template` | GET | JWT; any member | Download the CSV import template (header row + one example row). (Phase 2.) |
+| `/api/v1/io-points/import` | POST | JWT; `owner`, `admin`, `engineer` | Bulk import from a CSV file (multipart `file`). **CSV only** — XLSX is not implemented (openpyxl is not in `requirements.txt`). Validates all rows first, imports the valid ones, and reports per-row errors for invalid rows without failing the whole file. A tag that already exists in the same org+project updates the point in place. Returns `{imported, updated, skipped, failed, errors: [{row, tag, errors: [...]}]}`. Audited. (Phase 2.) |
+| `/api/v1/io-points/export` | POST | JWT; any member | Export the point list as CSV (body: `{project_id?}`). Contains only the active organisation's rows. Audited. (Phase 2.) |
 | `…/io-points/{io_point_id}` | GET | JWT; any member | Get. |
 | `…/io-points/{io_point_id}` | PATCH | JWT; `owner`, `admin`, `engineer` | Update. |
 | `…/io-points/{io_point_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
-| `…/io-points/validate` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Validate the project's point list (duplicate tags, missing controller/equipment, invalid signal/unit combinations). Returns `{issues: [{io_point_id?, code, message}]}`. (Phase 2.) |
+| `/api/v1/io-points/validate` | POST | JWT; `owner`, `admin`, `engineer`, `qa` | Validate a point list. **Accepts a JSON body** `{project_id?, rows: [...]}` (JSON was chosen over a CSV upload for this endpoint); each row uses the CSV columns below. Returns `{total_rows, rows_with_issues, issues: [{row, tag, errors: [...]}]}`. A tag that already exists in the DB is reported as an issue here (unlike import, where it updates in place). (Phase 2.) |
+
+**CSV columns** (import template, import file, export file): `tag, project_id, project_code, controller_tag, controller_id, equipment_tag, equipment_id, system_tag, signal_type, engineering_unit, description, is_critical`. `row` in import/validate issues is the 1-based line number in the CSV file (header is row 1); for JSON `/validate` it is the 1-based index in the submitted list. Reference tags resolve by code, then tag, then name, within the same organisation (and project, where applicable).
+
+**Validation rules (import + validate):** `tag` required; `signal_type` required and in the allowlist `AI, AO, DI, DO, AV, BV, MSI, MSO` (note: `MSI`/`MSO` are the import allowlist's multi-state values; the single-point API also accepts the Phase 0 free-form values); `engineering_unit`, when given, in the allowlist `%, °C, °F, Pa, kPa, bar, m3/h, l/s, ppm, V, A, kW, W, kWh, m, mm, Hz, rpm, lux, dB, m/s, kg, —` (unitless); `is_critical` must parse as a boolean (`true/false/1/0/yes/no`); project must resolve via `project_id` or `project_code` within the active organisation; controller/equipment/system references must resolve within the same organisation/project; duplicate tags within the file and (for `/validate`) against existing DB rows in the organisation are errors.
 
 **IO point schema:** `{id, organisation_id, project_id, controller_id, equipment_id, system_id, name, tag, point_type, signal_type, engineering_unit, description, is_critical, metadata, created_at, updated_at, created_by}`.
 
@@ -430,28 +450,50 @@ Base: `/api/v1/projects/{project_id}/io-points`.
 
 ## 15. Documents and Revisions
 
-Base: `/api/v1/projects/{project_id}/documents`.
+Base: `/api/v1/documents` (flat routes — the Phase 0 nested base
+`/projects/{project_id}/documents` is not used in Phase 2; the project
+is an optional field on upload, and list/get filter by `project_id`).
 
 ### 15.1 Documents
 
 | Endpoint | Method | Auth / Roles | Description |
 |---|---|---|---|
-| `…/documents` | GET | JWT; any member | List. Filters: `document_type`, `status`, `search`. Sort: `title`, `created_at`. |
-| `…/documents` | POST | JWT; `owner`, `admin`, `engineer` | Create document metadata (without a file) **or** upload the first revision in one multipart call — Phase 1 fixes which; the two-step flow below is the default. Body (JSON): `{title, document_type, status?}`. `201`. |
-| `…/documents/{document_id}` | GET | JWT; any member | Get metadata (includes `current_revision_id`, `content_hash_sha256`, `file_size_bytes`, `mime_type`). |
-| `…/documents/{document_id}` | PATCH | JWT; `owner`, `admin`, `engineer` | Update title/type/status. |
-| `…/documents/{document_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete document (storage object removed only by retention/GC). Audited. |
-| `…/documents/{document_id}/download` | GET | JWT; any member | Download the current revision's file (redirect to a short-lived presigned URL, or streamed response — Phase 1 decision). Audited (`read` + download). |
-| `…/documents/{document_id}/revisions` | GET | JWT; any member | List revisions (newest first). |
-| `…/documents/{document_id}/revisions` | POST | JWT; `owner`, `admin`, `engineer` | Upload a new revision (multipart: `file`, `change_note?`). Computes SHA-256; on duplicate hash within the organisation returns `409 duplicate_document` with `details.existing_document_id` (see §4). `201` on success. |
-| `…/documents/{document_id}/revisions/{revision_id}` | GET | JWT; any member | Get revision metadata. |
-| `…/documents/{document_id}/revisions/{revision_id}/download` | GET | JWT; any member | Download that revision. Audited. |
+| `/api/v1/documents` | GET | JWT; any member | List (pagination envelope). Filters: `project_id`, `search`. |
+| `/api/v1/documents` | POST | JWT; `owner`, `admin`, `engineer` | Upload a document (multipart: `file` required; `project_id?`, `name?` defaulting to the filename, `description?`). Creates the document + revision 1. `201`. Duplicate hash in the same org → `409 duplicate_document` (see below). |
+| `/api/v1/documents/{document_id}` | GET | JWT; any member | Get metadata + `current_revision` + `revision_count` + `revisions` (newest first). |
+| `/api/v1/documents/{document_id}` | PATCH | JWT; `owner`, `admin`, `engineer` | Update `name`/`description`/`project_id`. |
+| `/api/v1/documents/{document_id}` | DELETE | JWT; `owner`, `admin` | Soft-delete document (stored files are removed only by retention/GC). Audited. |
+| `/api/v1/documents/{document_id}/download` | GET | JWT; any member | Download the current revision's file (streamed response, `Content-Disposition: attachment`). Audited (`read` + download). |
+| `/api/v1/documents/{document_id}/revisions` | GET | JWT; any member | List revisions (newest first, pagination envelope). |
+| `/api/v1/documents/{document_id}/revisions` | POST | JWT; `owner`, `admin`, `engineer` | Upload a new revision (multipart: `file`). Always creates a new revision, even for identical bytes (same-document rule). `201`. |
+| `/api/v1/documents/{document_id}/revisions/{revision_id}/download` | GET | JWT; any member | Download that revision. Audited. |
 
-**Upload limits:** Maximum file size and allowed MIME types are deployment config (see `DEPLOYMENT_ARCHITECTURE.md`); exceeding them returns `413` / `415`. Files are stored under tenant-prefixed keys (`org/<organisation_id>/…`); the API never returns a raw storage credential.
+**Upload limits:** maximum file size **25 MB** (configurable via
+`MAX_UPLOAD_MB`, default 25); exceeding it returns `413
+file_too_large`. **MIME allowlist** (by file extension, which is the
+authority — the client-supplied multipart content type is not
+trusted): `.pdf`, `.docx`, `.xlsx`, `.csv`, `.png`, `.jpg`/`.jpeg`,
+`.txt`, `.dwg` (AutoCAD drawings are core BMS artefacts); anything
+else returns `415 unsupported_media_type`. Files are stored under
+tenant-prefixed keys (`org/<organisation_id>/documents/<document_id>/r<revision_number>/<filename>`)
+in local filesystem storage (`STORAGE_PATH`, default `./storage`) in
+Phase 2; the storage interface is designed so an S3 implementation can
+replace it in Phase 6 — **S3 is NOT live**. The API never returns a raw
+storage credential. Uploaded files are never committed (`storage/` is
+in `.gitignore`).
 
-**Document schema:** `{id, organisation_id, project_id, title, document_type, status, current_revision_id, storage_key, content_hash_sha256, file_size_bytes, mime_type, metadata, created_at, updated_at, created_by}`.
+**Duplicate rule (roadmap §4 exit criterion):** before storing, the
+SHA-256 of the uploaded file is checked against all revisions of all
+documents in the active organisation. A match on a *different*
+document returns `409 duplicate_document` with
+`details.existing_document_id` (and `existing_document_name`) and
+nothing is created or stored. A match on the *same* document (via
+`POST /{id}/revisions`) creates a new revision. A hash match in
+another organisation is never revealed.
 
-**Revision schema:** `{id, document_id, revision_number, storage_key, content_hash_sha256, file_size_bytes, mime_type, change_note, created_at, created_by}`.
+**Document schema:** `{id, organisation_id, project_id, name, description, current_revision_id, current_revision, revision_count, created_at, updated_at, created_by}`. (`title`/`document_type`/`status` from the Phase 0 schema are not implemented in Phase 2 — see `DATABASE_SCHEMA.md` §5.1.)
+
+**Revision schema:** `{id, document_id, revision_number, filename, content_type, size_bytes, sha256, storage_path, uploaded_by, created_at}`.
 
 ---
 
@@ -761,7 +803,7 @@ Base: `/api/v1/audit`.
 
 | Endpoint | Method | Auth / Roles | Description |
 |---|---|---|---|
-| `/api/v1/audit` | GET | JWT; `owner`, `admin` | List audit records for the active organisation. Cursor pagination. Filters: `action`, `resource_type`, `resource_id`, `user_id`, `from`, `to`. Sort: `created_at DESC` only. |
+| `/api/v1/audit` | GET | JWT; `owner`, `admin` | List audit records for the active organisation. **Page-based pagination envelope (Phase 2)** — the Phase 0 spec said cursor pagination for audit; the envelope is the Phase 2 rule for every list endpoint. Filters: `action`, `resource_type`, `resource_id`, `user_id`. Sort: `created_at DESC` only. |
 | `/api/v1/audit/{audit_id}` | GET | JWT; `owner`, `admin` | Get one audit record. |
 
 Audit records are **read-only** via the API. There is no POST/PATCH/DELETE for audit records. See `DATABASE_SCHEMA.md` §14 and `TENANT_SECURITY_DESIGN.md` §7.
@@ -780,7 +822,22 @@ Audit records are **read-only** via the API. There is no POST/PATCH/DELETE for a
 
 ## 33. Rate Limits and Idempotency
 
-- **Rate limits** (Phase 1 to fix numbers per deployment): per-user and per-organisation limits on auth endpoints (stricter) and on AI endpoints (quota + rate). Exceeding a limit returns `429 rate_limited` with a `Retry-After` header. Exact limits are deployment config, not part of this contract. **Phase 1 status: no rate limiting is implemented yet** — the `429` code exists in the error envelope but no limiter runs. Rate limits on auth endpoints are a Phase 2 deliverable (roadmap §4); recorded here, not claimed.
+- **Rate limits** (implemented in Phase 2, 2026-12-09 — in-memory
+  sliding-window limiter, `app/core/rate_limit.py`): `POST
+  /auth/login` — **5 attempts/minute per IP and 5 attempts/minute per
+  account (email)** (either dimension trips the limit; every attempt
+  counts, success or failure); `POST /auth/register` — **10
+  attempts/hour per IP**. Exceeding a limit returns `429 rate_limited`
+  with a `Retry-After` header (seconds). Limits are configurable via
+  `LOGIN_RATE_LIMIT_PER_MINUTE` (default 5) and
+  `REGISTER_RATE_LIMIT_PER_HOUR` (default 10). **Limitation:** the
+  limiter is per-process only — in a multi-process deployment each
+  process has its own counters, so the limit is approximate. A
+  Redis-backed limiter is a Phase 6 item. (slowapi 0.1.9 is compatible
+  with FastAPI 0.115.6 in principle, but the login policy is
+  two-dimensional — per-IP *and* per-account — which slowapi's single
+  key function per endpoint does not express cleanly, and the in-memory
+  limiter avoids a new dependency; recorded here, not silently chosen.)
 - **Idempotency:** `POST` endpoints that create resources accept an optional `Idempotency-Key` header (Phase 1+). Replaying the same key within the retention window returns the original response instead of creating a duplicate. AI session creation and file uploads are the first endpoints where this matters; Phase 1 records which endpoints support it.
 - **Request ids:** Every response carries an `X-Request-Id` header; clients should include it in bug reports. Server logs include it on every line for that request.
 

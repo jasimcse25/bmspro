@@ -3,37 +3,34 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { useState } from "react";
-import { DemoBanner } from "@/components/demo-banner";
+import { PaginationControls } from "@/components/pagination-controls";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { ApiError, createProject, getProjects, type Project } from "@/lib/api";
+import { ApiError, createProject, getProjects } from "@/lib/api";
 import { useRequireAuth } from "@/lib/auth";
-import { demoProjects, type DemoProject } from "@/lib/demo-data";
 
 const CAN_WRITE = ["owner", "admin", "engineer"];
 
-/** Narrows the live/demo project union for rendering. */
-function isLiveProject(p: Project | DemoProject): p is Project {
-  return "organisation_id" in p;
-}
-
 /**
- * Projects (Phase 1): protected route. Live list from GET /api/v1/projects
- * in the active organisation; project creation via POST /api/v1/projects
- * (owner/admin/engineer only — the backend enforces this; the form is
- * hidden for other roles). Demo data is shown ONLY as a labelled fallback
- * when the API is unreachable.
+ * Projects (Phase 2): protected route. Live paginated list from
+ * GET /api/v1/projects in the active organisation (Phase 2 envelope);
+ * project creation via POST /api/v1/projects (owner/admin/engineer
+ * only — the backend enforces this; the form is hidden for other
+ * roles). No demo fallback: when the API cannot be reached the page
+ * says so instead of showing fictional projects.
  */
 export default function ProjectsPage() {
   const auth = useRequireAuth();
   const queryClient = useQueryClient();
   const orgId = auth.activeOrganisation?.id;
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const projectsQuery = useQuery({
     enabled: auth.isAuthenticated && Boolean(orgId),
-    queryFn: () => getProjects(orgId),
-    queryKey: ["projects", orgId],
+    queryFn: () => getProjects(orgId, page, pageSize),
+    queryKey: ["projects", orgId, page, pageSize],
   });
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
@@ -46,7 +43,7 @@ export default function ProjectsPage() {
   }
 
   const live = projectsQuery.isSuccess;
-  const projects: Project[] = live ? projectsQuery.data : [];
+  const projects = live ? projectsQuery.data.items : [];
   const canWrite = auth.activeRole !== null && CAN_WRITE.includes(auth.activeRole);
 
   async function onCreate(e: React.FormEvent) {
@@ -58,9 +55,10 @@ export default function ProjectsPage() {
       setName("");
       setCode("");
       setDescription("");
+      setPage(1);
       await queryClient.invalidateQueries({ queryKey: ["projects", orgId] });
     } catch (cause) {
-      setError(cause instanceof ApiError ? (cause.detail() ?? cause.message) : "Could not create the project.");
+      setError(cause instanceof ApiError ? cause.friendlyMessage() : "Could not create the project.");
     } finally {
       setBusy(false);
     }
@@ -70,10 +68,13 @@ export default function ProjectsPage() {
     <div>
       <h1 className="text-2xl font-bold text-slate-50">Projects</h1>
       <p className="mt-1 text-sm text-slate-400">HVAC, BACnet and Modbus engineering projects.</p>
-      {!live && (
-        <div className="mt-6">
-          <DemoBanner context="The API could not be reached, so all projects listed here are demo data" />
-        </div>
+      {projectsQuery.isError && (
+        <p className="mt-6 rounded-md bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
+          Could not load projects:{" "}
+          {projectsQuery.error instanceof ApiError
+            ? projectsQuery.error.friendlyMessage()
+            : "the API could not be reached."}
+        </p>
       )}
       {live && projects.length === 0 && (
         <p className="mt-6 text-sm text-slate-400">No projects yet in {auth.activeOrganisation?.name}.</p>
@@ -102,28 +103,37 @@ export default function ProjectsPage() {
         </Card>
       )}
       <div className="mt-6 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-        {(live ? projects : demoProjects).map((p) => (
+        {projects.map((p) => (
           <Card key={p.id}>
             <CardHeader>
               <div className="flex items-start justify-between gap-2">
                 <CardTitle className="text-base">{p.name}</CardTitle>
                 <Badge variant="secondary">{p.status}</Badge>
               </div>
-              <CardDescription>
-                {isLiveProject(p) ? (p.client_name ?? p.code ?? "No client / code set") : p.site}
-              </CardDescription>
+              <CardDescription>{p.client_name ?? p.code ?? "No client / code set"}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3 text-sm">
-              {isLiveProject(p) ? (
-                <p className="text-slate-400">{p.description ?? "No description."}</p>
-              ) : (
-                <p className="text-slate-400">Type: <span className="text-slate-200">{p.type}</span> · IO points: <span className="text-slate-200">{p.points}</span></p>
-              )}
+              <p className="text-slate-400">{p.description ?? "No description."}</p>
               <Link className="inline-block font-medium text-sky-400 hover:underline" href={`/projects/${p.id}`}>Open project →</Link>
             </CardContent>
           </Card>
         ))}
       </div>
+      {live && (
+        <div className="mt-6">
+          <PaginationControls
+            onPageChange={setPage}
+            onPageSizeChange={(size) => {
+              setPageSize(size);
+              setPage(1);
+            }}
+            page={projectsQuery.data.page}
+            pageSize={projectsQuery.data.page_size}
+            totalItems={projectsQuery.data.total_items}
+            totalPages={projectsQuery.data.total_pages}
+          />
+        </div>
+      )}
     </div>
   );
 }

@@ -29,7 +29,31 @@ def envelope(code: str, message: str, details: dict | None = None) -> dict:
     return body
 
 
+class ApiError(Exception):
+    """An error with an explicit envelope code + details (Phase 2).
+
+    Use when the response must carry structured `details` alongside the
+    message — e.g. 409 duplicate_document with `existing_document_id`
+    (API_SPECIFICATION §4). Plain HTTPException keeps the Phase 1
+    behaviour (message only, code derived from the status).
+    """
+
+    def __init__(self, status_code: int, code: str, message: str, details: dict | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.details = details
+
+
 def install_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(ApiError)
+    async def _api_error_handler(_request: Request, exc: ApiError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=envelope(exc.code, exc.message, exc.details),
+        )
+
     @app.exception_handler(HTTPException)
     async def _http_handler(_request: Request, exc: HTTPException):
         code = _CODE_BY_STATUS.get(exc.status_code, "internal_error")
@@ -37,7 +61,8 @@ def install_error_handlers(app: FastAPI) -> None:
         # dicts is not used; detail is always the human message here.
         details = exc.detail if isinstance(exc.detail, dict) else None
         message = exc.detail if isinstance(exc.detail, str) else code
-        return JSONResponse(status_code=exc.status_code, content=envelope(code, message, details))
+        return JSONResponse(status_code=exc.status_code, content=envelope(code, message, details),
+                            headers=getattr(exc, "headers", None))
 
     @app.exception_handler(RequestValidationError)
     async def _validation_handler(_request: Request, exc: RequestValidationError):

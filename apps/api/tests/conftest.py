@@ -7,9 +7,12 @@ X-Organisation-Id header is only an organisation *selection* within an
 already-authenticated session (Phase 1) — it is never authentication.
 """
 import os
+import tempfile
 
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-do-not-use-in-production")
+# Phase 2: document uploads go to a throwaway temp dir, never ./storage.
+os.environ.setdefault("STORAGE_PATH", tempfile.mkdtemp(prefix="bmspro-test-storage-"))
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,6 +21,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.core.database import get_db
+from app.core.rate_limit import reset_rate_limits
 from app.main import app
 from app.models import Base
 
@@ -28,6 +32,7 @@ TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 @pytest.fixture(autouse=True)
 def _db():
     Base.metadata.create_all(bind=engine)
+    reset_rate_limits()  # Phase 2: login/register limits are per-test.
     yield
     Base.metadata.drop_all(bind=engine)
 
@@ -91,3 +96,37 @@ def headers(org_id: str) -> dict[str, str]:
     an organisation selection alongside a Bearer token (see auth_headers).
     A bare X-Organisation-Id header is NOT authentication in Phase 1."""
     return {"X-Organisation-Id": org_id}
+
+
+def make_project(client, token, name="Tower A BMS", code="TOWER-A"):
+    """Create a project for the token owner; returns the project dict."""
+    r = client.post("/api/v1/projects", json={"name": name, "code": code}, headers=auth_headers(token))
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def make_chain(client, token, project_id):
+    """Create building -> system -> equipment -> controller in one project.
+
+    Returns {"building": ..., "system": ..., "equipment": ..., "controller": ...}.
+    """
+    h = auth_headers(token)
+    r = client.post(f"/api/v1/projects/{project_id}/buildings",
+                    json={"name": "Tower A", "code": "TWR-A", "floors": 12}, headers=h)
+    assert r.status_code == 201, r.text
+    building = r.json()
+    r = client.post(f"/api/v1/projects/{project_id}/systems",
+                    json={"name": "AHU System", "system_type": "hvac", "building_id": building["id"]}, headers=h)
+    assert r.status_code == 201, r.text
+    system = r.json()
+    r = client.post(f"/api/v1/projects/{project_id}/equipment",
+                    json={"name": "AHU-01", "tag": "AHU-01", "equipment_type": "ahu",
+                          "system_id": system["id"], "building_id": building["id"]}, headers=h)
+    assert r.status_code == 201, r.text
+    equipment = r.json()
+    r = client.post(f"/api/v1/projects/{project_id}/controllers",
+                    json={"name": "DDC-01", "controller_type": "ddc", "system_id": system["id"],
+                          "equipment_id": equipment["id"], "vendor": "Siemens"}, headers=h)
+    assert r.status_code == 201, r.text
+    controller = r.json()
+    return {"building": building, "system": system, "equipment": equipment, "controller": controller}

@@ -181,8 +181,8 @@ export default function SettingsPage() {
           <CardContent className="space-y-3 text-sm">
             {membersQuery.isPending && <p className="text-slate-400">Loading members…</p>}
             {membersQuery.isError && <p className="text-amber-300">Could not load members — the API may be unreachable.</p>}
-            {membersQuery.isSuccess && membersQuery.data.length === 0 && <p className="text-slate-400">No members found.</p>}
-            {membersQuery.data?.map((m) => (
+            {membersQuery.isSuccess && membersQuery.data.items.length === 0 && <p className="text-slate-400">No members found.</p>}
+            {membersQuery.data?.items.map((m) => (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800 px-3 py-2" key={m.id}>
                 <span>
                   <span className="block font-medium text-slate-100">{m.user?.full_name || m.user?.email || m.user_id}</span>
@@ -223,10 +223,10 @@ export default function SettingsPage() {
                 {inviteMsg && <p className="text-slate-400" role="status">{inviteMsg}</p>}
               </form>
             )}
-            {canManage && invitationsQuery.data && invitationsQuery.data.length > 0 && (
+            {canManage && invitationsQuery.data && invitationsQuery.data.items.length > 0 && (
               <div className="border-t border-slate-800 pt-4">
                 <p className="font-medium text-slate-200">Pending invitations (recorded, no email sent)</p>
-                {invitationsQuery.data.filter((i) => i.status === "pending").map((i) => (
+                {invitationsQuery.data.items.filter((i) => i.status === "pending").map((i) => (
                   <p className="text-slate-400" key={i.id}>{i.email} · {i.role}</p>
                 ))}
               </div>
@@ -239,7 +239,7 @@ export default function SettingsPage() {
           <CardContent className="space-y-2 text-sm">
             <p>Base URL: <code className="font-mono text-slate-200">{API_BASE_URL}</code></p>
             <p className="text-slate-400">Set <code className="font-mono">NEXT_PUBLIC_API_URL</code> in <code className="font-mono">.env.local</code> to point at a different API. See README.md.</p>
-            <p className="text-slate-400">Tenant context comes from your signed-in session (Bearer token + the active organisation from /auth/me). <code className="font-mono">X-Organisation-Id</code> is only an organisation selection within that session — never authentication.</p>
+            <p className="text-slate-400">Tenant context comes from your signed-in session (httpOnly-cookie session via the Next.js proxy — the browser holds no token). <code className="font-mono">X-Organisation-Id</code> is only an organisation selection within that session — never authentication.</p>
           </CardContent>
         </Card>
       </div>

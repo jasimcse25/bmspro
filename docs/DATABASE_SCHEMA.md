@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Date** | 2026-12-09 |
-| **Status** | Phase 1 — migration 0002 implemented (see §15.1); the rest of this schema is unchanged from Phase 0 |
-| **Version** | 0.2.0 (Phase 1) |
+| **Status** | Phase 2 backend — migration 0003 implemented (see §15.2); the rest of this schema is unchanged from Phase 0 except the Phase 2 notes in §§4.3–4.4, 5, 6.1–6.2 |
+| **Version** | 0.3.0 (Phase 2 backend) |
 | **Database** | PostgreSQL 16 |
 | **ORM / Migrations** | SQLAlchemy 2.0, Alembic 1.13+ |
 | **Companion docs** | `FINAL_ARCHITECTURE.md` (product/stack), `TENANT_SECURITY_DESIGN.md` (RLS, RBAC), `API_SPECIFICATION.md` (how these tables are exposed) |
@@ -234,6 +234,12 @@ Roles are stored as the `membership_role` enum on `memberships` (see §3.2). The
 
 **Indexes:** `idx_buildings_org (organisation_id)`, `idx_buildings_project (project_id)`, `UNIQUE (project_id, code)` where `code IS NOT NULL AND deleted_at IS NULL`.
 
+> **Phase 2 implementation (2026-12-09, migration 0003):** `description`
+> and `metadata` JSONB are added (the Phase 0 table had neither). The
+> `UNIQUE (project_id, code)` constraint is NOT created in migration
+> 0003 — code uniqueness is not enforced in Phase 2; it is a later
+> hardening item, recorded here rather than silently omitted.
+
 ### 4.4 `systems`
 
 A "system" is a BMS/HVAC system within a project (e.g. AHU system, chilled-water system). Optionally linked to a building.
@@ -251,6 +257,11 @@ A "system" is a BMS/HVAC system within a project (e.g. AHU system, chilled-water
 | `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
 
 **Indexes:** `idx_systems_org (organisation_id)`, `idx_systems_project (project_id)`, `idx_systems_building (building_id)`.
+
+> **Phase 2 implementation (2026-12-09, migration 0003):** `code` and
+> `metadata` JSONB are added (the Phase 0 table had neither).
+> `system_type` is free text with an API-validated default of `other`
+> (no enum/CHECK in Phase 2).
 
 ---
 
@@ -279,6 +290,21 @@ Original files live in S3-compatible object storage. Postgres stores metadata, t
 
 **Indexes:** `idx_documents_org (organisation_id)`, `idx_documents_project (project_id)`, `idx_documents_project_status (project_id, status)`, `idx_documents_hash (content_hash_sha256)` (for duplicate detection within an organisation — queries always add `organisation_id`).
 
+> **Phase 2 implementation (2026-12-09, migration 0003) — deviations
+> from the Phase 0 table above, recorded here:** the document row
+> carries `name` + `description` (not `title` / `document_type` /
+> `status`); `project_id` is NULLABLE (organisation-level documents
+> exist); there is no `storage_key` / `content_hash_sha256` /
+> `file_size_bytes` / `mime_type` on the document row — those per-file
+> facts live on `document_revisions` (filename, content_type,
+> size_bytes, sha256, storage_path); `current_revision_id` is a plain
+> UUID string with **no FK** (avoids a circular DDL dependency between
+> the two tables; the application sets it after each revision); the
+> `metadata` JSONB column is not created in Phase 2. `document_type` /
+> `status` / `metadata` are later-phase additions. Duplicate detection
+> (§5.3) is implemented against `document_revisions.sha256` joined to
+> `documents.organisation_id` (see `API_SPECIFICATION.md` §15).
+
 ### 5.2 `document_revisions`
 
 One row per uploaded version of a document. Scoped transitively via `documents` (§1.3).
@@ -300,6 +326,14 @@ One row per uploaded version of a document. Scoped transitively via `documents` 
 
 **Constraints:** `UNIQUE (document_id, revision_number)`.
 **Indexes:** `idx_doc_revisions_doc (document_id, revision_number DESC)`.
+
+> **Phase 2 implementation (2026-12-09, migration 0003):** the
+> revision row carries `filename`, `content_type`, `size_bytes`,
+> `sha256`, `storage_path` and `uploaded_by` (the Phase 0 `storage_key`
+> is implemented as `storage_path`; `change_note` is not created in
+> Phase 2). Storage in Phase 2 is the local filesystem under
+> `STORAGE_PATH` (default `./storage`); the storage interface is
+> designed for an S3 replacement in Phase 6 — S3 is NOT live.
 
 ### 5.3 Duplicate detection
 
@@ -331,6 +365,13 @@ Before creating a revision, the service computes the SHA-256 of the uploaded fil
 **Constraints:** `UNIQUE (project_id, tag)` where `tag IS NOT NULL AND deleted_at IS NULL`.
 **Indexes:** `idx_equipment_org (organisation_id)`, `idx_equipment_project (project_id)`, `idx_equipment_system (system_id)`.
 
+> **Phase 2 implementation (2026-12-09, migration 0003):** `code` and
+> `description` are added. `system_id` is required at the API level
+> (equipment belongs to a system) but stays nullable in the database.
+> The `UNIQUE (project_id, tag)` constraint is NOT created in
+> migration 0003 — tag uniqueness is enforced in application code on
+> create only in Phase 2; the DB constraint is a later hardening item.
+
 ### 6.2 `controllers`
 
 A controller belongs to a project and, where known, to an equipment item and a system.
@@ -353,6 +394,14 @@ A controller belongs to a project and, where known, to an equipment item and a s
 | `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **yes** |
 
 **Indexes:** `idx_controllers_org (organisation_id)`, `idx_controllers_project (project_id)`, `idx_controllers_equipment (equipment_id)`.
+
+> **Phase 2 implementation (2026-12-09, migration 0003) — decisions:**
+> `building_id` is added (the Phase 0 table had no building link): a
+> controller belongs to a building and/or a system (and optionally an
+> equipment item); at least one of `building_id` / `system_id` /
+> `equipment_id` is required at the API level. `code` and `description`
+> are added. `project_id` is required. `network_address` remains
+> informational only — no endpoint uses it to open a live connection.
 
 ### 6.3 `io_points`
 
@@ -915,6 +964,39 @@ on top of it. The application sets `app.current_organisation_id` /
 (`app/core/security.py::set_tenant_context`) — a no-op on SQLite.
 
 **Migration order note:** RLS policies are created in the same migration as the table (or in a dedicated follow-up migration in Phase 1), and are enabled (`ALTER TABLE … ENABLE ROW LEVEL SECURITY`) with `FORCE ROW LEVEL SECURITY` considered for the application role in Phase 1 — the exact choice is recorded in the migration and in `TENANT_SECURITY_DESIGN.md`.
+
+### 15.2 Phase 2 implementation — migration 0003 (`0003_phase2_entities_documents`, 2026-12-09)
+
+Migration 0003 is the Phase 2 migration. It is linear (`0002` →
+`0003`, reversible `downgrade()` implemented) and verified against
+SQLite only — **RLS execution against Postgres 16 is NOT verified**
+(no Postgres in the dev VM; see `IMPLEMENTATION_STATUS.md`).
+
+New tables (all UUID PKs, `created_at`/`updated_at`, `created_by`,
+`deleted_at` soft-delete unless noted):
+
+| Table | Purpose | Key columns |
+|---|---|---|
+| `buildings` | Buildings within a project | `organisation_id`, `project_id`, `name`, `code`, `address`, `floors`, `floor_area_m2`, `description`, `metadata` JSON |
+| `systems` | BMS/HVAC systems within a project | `organisation_id`, `project_id`, `building_id` (nullable), `name`, `code`, `system_type`, `description`, `metadata` JSON |
+| `equipment` | Equipment items | `organisation_id`, `project_id`, `system_id` (nullable in DB, required at API), `building_id` (nullable), `name`, `code`, `tag`, `equipment_type`, `manufacturer`, `model`, `location`, `description`, `metadata` JSON |
+| `controllers` | Controllers | `organisation_id`, `project_id`, `building_id` (nullable, Phase 2 addition), `system_id`, `equipment_id` (both nullable), `name`, `code`, `controller_type`, `vendor`, `model`, `firmware_version`, `network_address`, `description`, `metadata` JSON |
+| `documents` | Document metadata | `organisation_id`, `project_id` (nullable), `name`, `description`, `current_revision_id` (plain UUID, no FK) |
+| `document_revisions` | Immutable revision history | `document_id` FK, `revision_number`, `filename`, `content_type`, `size_bytes`, `sha256`, `storage_path`, `uploaded_by`; `UNIQUE (document_id, revision_number)`; no soft-delete |
+
+RLS enabled in 0003 (Postgres only; the SQL is skipped on SQLite) on:
+`buildings`, `systems`, `equipment`, `controllers`, `documents` (one
+tenant policy each, same shape as 0002) and `document_revisions`
+(scoped transitively via a join to `documents`). `FORCE RLS` is
+deliberately NOT enabled, same reason as 0002.
+
+Not done in 0003 (recorded, not hidden): no FK constraints are added
+to the existing `io_points.controller_id` / `equipment_id` /
+`system_id` columns (they remain plain UUID strings; reference
+validity is enforced in application code); the `UNIQUE (project_id,
+code)` (buildings) and `UNIQUE (project_id, tag)` (equipment)
+constraints from the Phase 0 schema are not created — uniqueness is
+enforced in application code where the API requires it.
 
 ---
 

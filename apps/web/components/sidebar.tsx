@@ -40,7 +40,7 @@ export function Sidebar() {
         <span className="block text-base font-bold tracking-tight text-slate-100">
           BMS Engineering <span className="text-sky-400">Pro AI</span>
         </span>
-        <span className="mt-1 block text-xs text-slate-500">Phase 1 · Auth + organisations</span>
+        <span className="mt-1 block text-xs text-slate-500">Phase 2 · Dashboard, documents & IO</span>
       </Link>
       <nav className="flex flex-col gap-1 p-3" aria-label="Main navigation">
         {NAV.map((item) => {

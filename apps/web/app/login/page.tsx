@@ -9,12 +9,14 @@ import { ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 
 /**
- * Real sign-in / registration (Phase 1).
- * Calls POST /api/v1/auth/login and POST /api/v1/auth/register; tokens are
- * stored by the API client (localStorage — see lib/tokens.ts). Login errors
- * are shown exactly as the backend reports them; the backend deliberately
- * returns the same message for "unknown email" and "wrong password" so
- * this page cannot be used to enumerate accounts.
+ * Real sign-in / registration (Phase 2).
+ * Calls POST /api/v1/auth/login and POST /api/v1/auth/register through the
+ * Next.js proxy, which stores the tokens as httpOnly cookies — the browser
+ * never sees them. Login errors are shown exactly as the backend reports
+ * them; the backend deliberately returns the same message for "unknown
+ * email" and "wrong password" so this page cannot be used to enumerate
+ * accounts. A 429 (too many attempts) gets the friendly rate-limit message
+ * from ApiError.friendlyMessage().
  */
 export default function LoginPage() {
   const auth = useAuth();
@@ -41,10 +43,12 @@ export default function LoginPage() {
     } catch (cause) {
       if (cause instanceof ApiError) {
         setError(
-          cause.detail() ??
-            (cause.status === null
-              ? "Could not reach the API. Is the backend running at NEXT_PUBLIC_API_URL?"
-              : `Sign-in failed (${cause.status}).`),
+          cause.status === 429
+            ? cause.friendlyMessage()
+            : (cause.detail() ??
+              (cause.status === null
+                ? "Could not reach the API. Is the backend running at NEXT_PUBLIC_API_URL?"
+                : `Sign-in failed (${cause.status}).`)),
         );
       } else {
         setError(cause instanceof Error ? cause.message : "Sign-in failed.");

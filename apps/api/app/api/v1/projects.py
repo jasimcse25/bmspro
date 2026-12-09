@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit
 from app.core.database import get_db
+from app.core.pagination import Page, paginate
 from app.core.security import TenantContext, require_roles, resolve_tenant
 from app.models.project import Project
 from app.schemas.project import ProjectCreate, ProjectRead, ProjectUpdate
@@ -54,7 +55,7 @@ def create_project(
     return project
 
 
-@router.get("", response_model=list[ProjectRead])
+@router.get("", response_model=Page[ProjectRead])
 def list_projects(
     ctx: TenantContext = _READ,
     db: Session = Depends(get_db),
@@ -72,8 +73,7 @@ def list_projects(
         q = q.filter(Project.status == status)
     if search:
         q = q.filter(Project.name.ilike(f"%{search}%"))
-    q = q.order_by(Project.created_at.desc())
-    return q.offset((page - 1) * page_size).limit(page_size).all()
+    return paginate(q.order_by(Project.created_at.desc()), page, page_size)
 
 
 @router.get("/{project_id}", response_model=ProjectRead)

@@ -18,7 +18,7 @@ def test_register_creates_user_and_owner_org(client):
         headers=auth_headers(data["access_token"]),
     )
     assert r.status_code == 200
-    assert r.json()[0]["role"] == "owner"
+    assert r.json()["items"][0]["role"] == "owner"
 
 
 def test_register_duplicate_email_is_409(client):

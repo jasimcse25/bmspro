@@ -22,6 +22,7 @@ from app.core.security import set_tenant_context
 from tests.conftest import TestingSession
 
 MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0002_phase1_auth_rls.py"
+MIGRATION_0003 = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0003_phase2_entities_documents.py"
 API_DIR = pathlib.Path(__file__).resolve().parents[1]
 ALEMBIC_BIN = API_DIR / ".venv" / "bin" / "alembic"
 
@@ -42,12 +43,27 @@ def test_migration_0002_exists_and_is_linear():
     # the revision files and by the alembic console script (see below).
     m1 = (API_DIR / "alembic" / "versions" / "0001_initial.py").read_text()
     m2 = MIGRATION.read_text()
+    m3 = MIGRATION_0003.read_text()
     assert re.search(r'^revision = "0001"', m1, re.M) and 'down_revision = None' in m1
     assert re.search(r'^revision = "0002"', m2, re.M)
     assert re.search(r'^down_revision = "0001"', m2, re.M)
+    assert re.search(r'^revision = "0003"', m3, re.M)
+    assert re.search(r'^down_revision = "0002"', m3, re.M)
     r = _alembic("heads")
     assert r.returncode == 0, r.stderr
-    assert "0002" in r.stdout
+    assert "0003" in r.stdout
+
+
+def test_migration_0003_contains_rls_for_new_tenant_tables():
+    text = MIGRATION_0003.read_text()
+    for table in ["buildings", "systems", "equipment", "controllers", "documents", "document_revisions"]:
+        assert f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY" in text, table
+    for policy in ["buildings_tenant_policy", "systems_tenant_policy",
+                   "equipment_tenant_policy", "controllers_tenant_policy",
+                   "documents_tenant_policy", "document_revisions_tenant_policy"]:
+        assert policy in text, policy
+    assert "current_setting('app.current_organisation_id', true) <> ''" in text
+    assert "FORCE ROW LEVEL SECURITY is deliberately NOT enabled" in text
 
 
 def test_migration_0002_contains_rls_for_all_tenant_tables():
@@ -80,7 +96,9 @@ def test_migrations_apply_cleanly_on_sqlite(tmp_path):
     tables = {row[0] for row in sqlite3.connect(db_path).execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"organisations", "users", "memberships", "projects", "io_points",
-            "refresh_tokens", "invitations", "audit_records", "alembic_version"} <= tables
+            "refresh_tokens", "invitations", "audit_records", "alembic_version",
+            "buildings", "systems", "equipment", "controllers",
+            "documents", "document_revisions"} <= tables
 
 
 def test_set_tenant_context_is_noop_on_sqlite():

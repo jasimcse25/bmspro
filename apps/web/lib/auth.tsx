@@ -15,24 +15,26 @@ import {
   type Organisation,
   type User,
 } from "@/lib/api";
-import { getAccessToken } from "@/lib/tokens";
 
 /**
- * Auth context (Phase 1).
+ * Auth context (Phase 2).
  *
- * Current user comes from GET /api/v1/auth/me; the active organisation is
- * the token's org claim as reported by /me (switching calls
- * POST /api/v1/auth/switch-organisation, which issues fresh tokens scoped
- * to the new org). Tokens live in localStorage — see lib/tokens.ts for the
- * honest limitation (not httpOnly; httpOnly-cookie proxy is Phase 2 work).
+ * Current user comes from GET /api/v1/auth/me through the Next.js proxy
+ * (`app/api/proxy/[...path]/route.ts`). Tokens live in httpOnly cookies
+ * set by the proxy — the browser never sees them and nothing is kept in
+ * localStorage (Phase 1's `lib/tokens.ts` is deleted). Because the
+ * client cannot read httpOnly cookies, "is there a session?" is decided
+ * by whether /me succeeds, not by a stored token: the /me query runs on
+ * every page load (no `enabled` gate) and `isAuthenticated` is simply
+ * `meQuery.isSuccess`. A 401 from /me means "not signed in" and the
+ * protected-route guard redirects to /login.
  *
  * Protected routes are guarded client-side by `useRequireAuth()` (see
  * below). That is a UX guard, not a security boundary: the real boundary
  * is the backend, which returns 401 for every unauthenticated tenant
- * request. A client-side guard is the only option with localStorage tokens
- * (the server cannot see them), and pages may flash briefly before the
- * redirect while /me is loading — `isLoading` lets pages render a
- * "Checking sign-in…" state instead of demo data in that window.
+ * request. Pages may flash briefly before the redirect while /me is
+ * loading — `isLoading` lets pages render a "Checking sign-in…" state
+ * instead of data in that window.
  */
 
 export type AuthState = {
@@ -54,13 +56,13 @@ const AuthContext = React.createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
-  // Bumped on login/logout/switch so the /me query re-runs even though
-  // the token itself lives outside React state (localStorage).
+  // Bumped on login/logout/switch so the /me query re-runs.
   const [sessionVersion, setSessionVersion] = React.useState(0);
-  const [hasToken, setHasToken] = React.useState<boolean>(() => getAccessToken() !== null);
 
+  // Always enabled: with httpOnly cookies there is no client-side token
+  // to check, so /me itself is the session probe. A 401 is the normal
+  // "not signed in" outcome, not an error to retry.
   const meQuery = useQuery({
-    enabled: hasToken,
     queryFn: getMe,
     queryKey: ["me", sessionVersion],
     retry: false,
@@ -78,17 +80,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const value: AuthState = {
     activeOrganisation,
     activeRole,
-    isAuthenticated: hasToken && meQuery.isSuccess,
-    isLoading: hasToken && (meQuery.isPending || meQuery.isFetching),
+    isAuthenticated: meQuery.isSuccess,
+    isLoading: meQuery.isPending,
     login: async (email, password) => {
       await apiLogin(email, password);
-      setHasToken(true);
       setSessionVersion((v) => v + 1);
       await queryClient.invalidateQueries({ queryKey: ["me"] });
     },
     logout: async () => {
       await apiLogout();
-      setHasToken(false);
       setSessionVersion((v) => v + 1);
       queryClient.clear();
     },
@@ -96,7 +96,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     organisations: me?.organisations ?? [],
     register: async (email, fullName, password, organisationName) => {
       await apiRegister(email, fullName, password, organisationName);
-      setHasToken(true);
       setSessionVersion((v) => v + 1);
       await queryClient.invalidateQueries({ queryKey: ["me"] });
     },

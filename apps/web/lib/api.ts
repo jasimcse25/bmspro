@@ -1,33 +1,40 @@
 import { z } from "zod";
 
-import { clearTokens, getAccessToken, getRefreshToken, setTokens } from "./tokens";
-
 /**
- * Typed API client for the BMS Engineering Pro AI backend (Phase 1).
+ * Typed API client for the BMS Engineering Pro AI backend (Phase 2).
  *
- * Base URL comes from NEXT_PUBLIC_API_URL (default http://localhost:8000).
- * No request is made at import time; every function is an explicit call.
- * Errors are honest: non-2xx responses and invalid payloads throw ApiError
- * with the status / validation detail, never silent fallback data.
+ * Every request goes through the Next.js proxy at `/api/proxy/...`
+ * (`app/api/proxy/[...path]/route.ts`), which forwards to FastAPI and
+ * attaches the access token from an httpOnly cookie as a Bearer header.
+ * The browser never holds a token and never calls FastAPI directly:
+ * no `Authorization` header is built here and nothing is read from
+ * localStorage (Phase 1's `lib/tokens.ts` is deleted).
  *
- * Auth: every protected call sends `Authorization: Bearer <access_token>`
- * (stored in localStorage — see lib/tokens.ts for the honest limitation).
- * `X-Organisation-Id` is sent ONLY as an organisation *selection* within an
- * already-authenticated session (API_SPECIFICATION §2.3); it is never
- * authentication. The interim header-as-auth was removed in Phase 1.
+ * `API_BASE_URL` / `buildApiUrl` still describe the *backend* origin
+ * (used by the proxy and for display, e.g. the API-health card); they
+ * are not request URLs from the browser.
+ *
+ * Errors are honest: non-2xx responses and invalid payloads throw
+ * ApiError with the status / envelope code / detail, never silent
+ * fallback data. A 429 (`rate_limited`) gets a friendly message via
+ * `ApiError.friendlyMessage()` instead of a generic error.
  *
  * Refresh: on a 401 from an authenticated call, the client tries one
- * refresh-token rotation (POST /api/v1/auth/refresh) and retries the call
- * once. If refresh fails, tokens are cleared and the original 401 is
- * re-thrown so the UI can redirect to /login.
+ * refresh-token rotation (POST /api/v1/auth/refresh through the proxy —
+ * the refresh token comes from its httpOnly cookie) and retries the call
+ * once. If refresh fails, the original 401 is re-thrown so the UI can
+ * redirect to /login.
  *
- * NOTE (Phase 1 deviation from API_SPECIFICATION §3): list endpoints return
- * a bare JSON array in Phase 1, not the `{items, page, page_size, ...}`
- * envelope. The envelope is deferred; see IMPLEMENTATION_STATUS.md.
+ * Lists (Phase 2): ALL list endpoints return the pagination envelope
+ * `{items, page, page_size, total_items, total_pages}` — see
+ * `pageSchema` / `Page`. `?page=1&page_size=20`, max 100; invalid
+ * values are a 400 from the backend.
  */
 
 export const API_BASE_URL: string =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+export const PROXY_PREFIX = "/api/proxy";
 
 export function buildApiUrl(path: string, baseUrl: string = API_BASE_URL): string {
   const base = baseUrl.replace(/\/+$/, "");
@@ -35,19 +42,64 @@ export function buildApiUrl(path: string, baseUrl: string = API_BASE_URL): strin
   return `${base}${cleanPath}`;
 }
 
+/** Browser-side URL for a backend path: `/api/proxy` + the backend path. */
+export function buildProxyUrl(path: string): string {
+  const cleanPath = path.startsWith("/") ? path : `/${path}`;
+  return `${PROXY_PREFIX}${cleanPath}`;
+}
+
 export class ApiError extends Error {
   readonly status: number | null;
   readonly body: string | null;
+  /** Seconds from the upstream Retry-After header, when present (429s). */
+  readonly retryAfter: number | null;
 
-  constructor(message: string, status: number | null = null, body: string | null = null) {
+  constructor(
+    message: string,
+    status: number | null = null,
+    body: string | null = null,
+    retryAfter: number | null = null,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.body = body;
+    this.retryAfter = retryAfter;
   }
 
-  /** Human-readable `detail` from the backend error envelope, if present. */
+  /** Parsed backend error envelope, if the body is one. */
+  envelope(): { code?: unknown; details?: unknown; message?: unknown } | null {
+    if (!this.body) return null;
+    try {
+      const parsed: unknown = JSON.parse(this.body);
+      if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
+        const err = (parsed as { error: unknown }).error;
+        if (typeof err === "object" && err !== null) return err as { code?: unknown; details?: unknown; message?: unknown };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  /** Backend error `code` (e.g. `rate_limited`, `duplicate_document`). */
+  code(): string | null {
+    const code = this.envelope()?.code;
+    return typeof code === "string" ? code : null;
+  }
+
+  /** Backend error `details` (e.g. `existing_document_id` on a 409). */
+  details(): Record<string, unknown> | null {
+    const details = this.envelope()?.details;
+    return typeof details === "object" && details !== null
+      ? (details as Record<string, unknown>)
+      : null;
+  }
+
+  /** Human-readable `detail` / `message` from the backend error envelope, if present. */
   detail(): string | null {
+    const env = this.envelope();
+    if (env && typeof env.message === "string") return env.message;
     if (!this.body) return null;
     try {
       const parsed: unknown = JSON.parse(this.body);
@@ -55,19 +107,26 @@ export class ApiError extends Error {
         const detail = (parsed as { detail: unknown }).detail;
         return typeof detail === "string" ? detail : null;
       }
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        "error" in parsed &&
-        typeof (parsed as { error: unknown }).error === "object"
-      ) {
-        const err = (parsed as { error: { message?: unknown } }).error;
-        return typeof err.message === "string" ? err.message : null;
-      }
     } catch {
       return null;
     }
     return null;
+  }
+
+  /**
+   * User-facing message. Rate limits get a friendly "too many attempts"
+   * message (with the Retry-After wait when the backend sent one)
+   * instead of the raw envelope text; everything else uses the backend
+   * detail, falling back to the generic message.
+   */
+  friendlyMessage(): string {
+    if (this.status === 429 || this.code() === "rate_limited") {
+      if (this.retryAfter !== null && this.retryAfter > 0) {
+        return `Too many attempts — please wait ${this.retryAfter} second${this.retryAfter === 1 ? "" : "s"} and try again.`;
+      }
+      return "Too many attempts — please wait a moment and try again.";
+    }
+    return this.detail() ?? this.message;
   }
 }
 
@@ -137,6 +196,11 @@ export const InvitationSchema = z.object({
 });
 export type Invitation = z.infer<typeof InvitationSchema>;
 
+/**
+ * Token response as FastAPI returns it. The browser never sees this
+ * shape: the proxy strips `access_token` / `refresh_token` into
+ * httpOnly cookies and returns `SessionResponseSchema` instead.
+ */
 export const TokenResponseSchema = z.object({
   access_token: z.string(),
   active_organisation_id: z.string().nullable().optional(),
@@ -147,6 +211,13 @@ export const TokenResponseSchema = z.object({
   user: UserSchema,
 });
 export type TokenResponse = z.infer<typeof TokenResponseSchema>;
+
+/** What the proxy returns for login/register/switch/refresh: the token response minus the tokens. */
+export const SessionResponseSchema = TokenResponseSchema.omit({
+  access_token: true,
+  refresh_token: true,
+});
+export type SessionResponse = z.infer<typeof SessionResponseSchema>;
 
 export const MeResponseSchema = z.object({
   active_organisation_id: z.string().nullable().optional(),
@@ -175,16 +246,17 @@ export type Project = z.infer<typeof ProjectSchema>;
 
 /**
  * IO point as returned by the backend (app/schemas/io_point.py).
- * Phase 0's frontend schema wrongly required `protocol`/`address`; the
- * backend has no such fields — it has `tag`, `signal_type` and
- * `engineering_unit` (mirrored as `unit`). `point_type` is a plain string
- * here because the backend accepts the DATABASE_SCHEMA §6.3 values
- * (AI/AO/DI/DO/AV/BV/MV) plus Phase 0 legacy values.
+ * `controller_id` / `equipment_id` / `system_id` were added to the
+ * response in Phase 2. `point_type` is a plain string: the backend
+ * accepts the DATABASE_SCHEMA §6.3 values (AI/AO/DI/DO/AV/BV/MV) plus
+ * Phase 0 legacy values.
  */
 export const IoPointSchema = z.object({
+  controller_id: z.string().nullable().optional(),
   created_at: z.string().optional(),
   description: z.string().nullable().optional(),
   engineering_unit: z.string().nullable().optional(),
+  equipment_id: z.string().nullable().optional(),
   id: z.string(),
   is_critical: z.boolean().optional(),
   name: z.string(),
@@ -192,6 +264,7 @@ export const IoPointSchema = z.object({
   point_type: z.string(),
   project_id: z.string(),
   signal_type: z.string().nullable().optional(),
+  system_id: z.string().nullable().optional(),
   tag: z.string().nullable().optional(),
   unit: z.string().nullable().optional(),
   updated_at: z.string().optional(),
@@ -205,6 +278,193 @@ export const AiHealthSchema = z.object({
     .optional(),
 });
 export type AiHealth = z.infer<typeof AiHealthSchema>;
+
+// ------------------------------------------------------------ pagination
+/** The Phase 2 list envelope (API_SPECIFICATION §3). */
+export function pageSchema<T>(itemSchema: z.ZodType<T>) {
+  return z.object({
+    items: z.array(itemSchema),
+    page: z.number(),
+    page_size: z.number(),
+    total_items: z.number(),
+    total_pages: z.number(),
+  });
+}
+export type Page<T> = {
+  items: T[];
+  page: number;
+  page_size: number;
+  total_items: number;
+  total_pages: number;
+};
+
+/** `?page=…&page_size=…` query string for list endpoints (max 100). */
+export function listParams(page: number = 1, pageSize: number = 20): string {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  return `?${params.toString()}`;
+}
+
+// -------------------------------------------------------------- dashboard
+export const AuditActivitySchema = z.object({
+  action: z.string(),
+  created_at: z.string(),
+  id: z.string(),
+  resource_id: z.string().nullable().optional(),
+  resource_type: z.string(),
+  user_id: z.string().nullable().optional(),
+});
+export type AuditActivity = z.infer<typeof AuditActivitySchema>;
+
+export const DashboardSummarySchema = z.object({
+  buildings_count: z.number(),
+  controllers_count: z.number(),
+  documents_count: z.number(),
+  equipment_count: z.number(),
+  io_points_count: z.number(),
+  projects_count: z.number(),
+  recent_activity: z.array(AuditActivitySchema),
+  systems_count: z.number(),
+});
+export type DashboardSummary = z.infer<typeof DashboardSummarySchema>;
+
+// --------------------------------------------------------------- entities
+export const BuildingSchema = z.object({
+  address: z.string().nullable().optional(),
+  code: z.string().nullable().optional(),
+  created_at: z.string(),
+  created_by: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  floor_area_m2: z.number().nullable().optional(),
+  floors: z.number().nullable().optional(),
+  id: z.string(),
+  metadata: z.record(z.unknown()).optional(),
+  name: z.string(),
+  organisation_id: z.string(),
+  project_id: z.string(),
+  updated_at: z.string(),
+});
+export type Building = z.infer<typeof BuildingSchema>;
+
+export const SystemSchema = z.object({
+  building_id: z.string().nullable().optional(),
+  code: z.string().nullable().optional(),
+  created_at: z.string(),
+  created_by: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  id: z.string(),
+  metadata: z.record(z.unknown()).optional(),
+  name: z.string(),
+  organisation_id: z.string(),
+  project_id: z.string(),
+  system_type: z.string(),
+  updated_at: z.string(),
+});
+export type System = z.infer<typeof SystemSchema>;
+
+export const EquipmentSchema = z.object({
+  building_id: z.string().nullable().optional(),
+  code: z.string().nullable().optional(),
+  created_at: z.string(),
+  created_by: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  equipment_type: z.string(),
+  id: z.string(),
+  location: z.string().nullable().optional(),
+  manufacturer: z.string().nullable().optional(),
+  metadata: z.record(z.unknown()).optional(),
+  model: z.string().nullable().optional(),
+  name: z.string(),
+  organisation_id: z.string(),
+  project_id: z.string(),
+  system_id: z.string().nullable().optional(),
+  tag: z.string().nullable().optional(),
+  updated_at: z.string(),
+});
+export type Equipment = z.infer<typeof EquipmentSchema>;
+
+export const ControllerSchema = z.object({
+  building_id: z.string().nullable().optional(),
+  code: z.string().nullable().optional(),
+  controller_type: z.string(),
+  created_at: z.string(),
+  created_by: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  equipment_id: z.string().nullable().optional(),
+  firmware_version: z.string().nullable().optional(),
+  id: z.string(),
+  metadata: z.record(z.unknown()).optional(),
+  model: z.string().nullable().optional(),
+  name: z.string(),
+  network_address: z.string().nullable().optional(),
+  organisation_id: z.string(),
+  project_id: z.string(),
+  system_id: z.string().nullable().optional(),
+  updated_at: z.string(),
+  vendor: z.string().nullable().optional(),
+});
+export type Controller = z.infer<typeof ControllerSchema>;
+
+// -------------------------------------------------------------- documents
+export const DocumentRevisionSchema = z.object({
+  content_type: z.string().nullable().optional(),
+  created_at: z.string(),
+  document_id: z.string(),
+  filename: z.string(),
+  id: z.string(),
+  revision_number: z.number(),
+  sha256: z.string(),
+  size_bytes: z.number(),
+  storage_path: z.string(),
+  uploaded_by: z.string().nullable().optional(),
+});
+export type DocumentRevision = z.infer<typeof DocumentRevisionSchema>;
+
+export const DocumentSchema = z.object({
+  created_at: z.string(),
+  created_by: z.string().nullable().optional(),
+  current_revision: DocumentRevisionSchema.nullable().optional(),
+  current_revision_id: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  id: z.string(),
+  name: z.string(),
+  organisation_id: z.string(),
+  project_id: z.string().nullable().optional(),
+  revision_count: z.number(),
+  updated_at: z.string(),
+});
+export type Document = z.infer<typeof DocumentSchema>;
+
+export const DocumentDetailSchema = DocumentSchema.extend({
+  revisions: z.array(DocumentRevisionSchema),
+});
+export type DocumentDetail = z.infer<typeof DocumentDetailSchema>;
+
+// ------------------------------------------------------------ IO bulk ops
+export const RowIssueSchema = z.object({
+  errors: z.array(z.string()),
+  row: z.number(),
+  tag: z.string().nullable().optional(),
+});
+export type RowIssue = z.infer<typeof RowIssueSchema>;
+
+export const ImportSummarySchema = z.object({
+  errors: z.array(RowIssueSchema),
+  failed: z.number(),
+  imported: z.number(),
+  skipped: z.number(),
+  updated: z.number(),
+});
+export type ImportSummary = z.infer<typeof ImportSummarySchema>;
+
+export const ValidateResponseSchema = z.object({
+  issues: z.array(RowIssueSchema),
+  rows_with_issues: z.number(),
+  total_rows: z.number(),
+});
+export type ValidateResponse = z.infer<typeof ValidateResponseSchema>;
 
 type RequestOptions = {
   /** Organisation selection header (validated membership selection only). */
@@ -226,33 +486,42 @@ async function doFetch(url: string, init: RequestInit): Promise<Response> {
   }
 }
 
-function buildHeaders(options: RequestOptions, accessToken: string | null): Record<string, string> {
+function buildHeaders(options: RequestOptions): Record<string, string> {
+  // No Authorization header is built in the browser: the proxy attaches
+  // the httpOnly-cookie token as Bearer server-side.
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
   if (options.organisationId) headers["X-Organisation-Id"] = options.organisationId;
   return headers;
 }
 
+function parseRetryAfter(response: Response): number | null {
+  const raw = response.headers.get("retry-after");
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+async function throwApiError(response: Response, url: string): Promise<never> {
+  const body = await response.text().catch(() => "");
+  throw new ApiError(
+    `API request failed: ${response.status} ${response.statusText} for ${url}`,
+    response.status,
+    body || null,
+    parseRetryAfter(response),
+  );
+}
+
 async function refreshAccessToken(): Promise<boolean> {
-  const refreshToken = getRefreshToken();
-  if (!refreshToken) return false;
-  const response = await doFetch(buildApiUrl("/api/v1/auth/refresh"), {
-    body: JSON.stringify({ refresh_token: refreshToken }),
+  // The refresh token comes from its httpOnly cookie (read by the proxy);
+  // the browser sends no token material with this call.
+  const response = await doFetch(buildProxyUrl("/api/v1/auth/refresh"), {
+    credentials: "same-origin",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
     method: "POST",
   });
-  if (!response.ok) {
-    clearTokens();
-    return false;
-  }
+  if (!response.ok) return false;
   const json: unknown = await response.json().catch(() => null);
-  const parsed = TokenResponseSchema.safeParse(json);
-  if (!parsed.success) {
-    clearTokens();
-    return false;
-  }
-  setTokens(parsed.data.access_token, parsed.data.refresh_token);
-  return true;
+  return SessionResponseSchema.safeParse(json).success;
 }
 
 async function requestJson<T>(
@@ -260,36 +529,26 @@ async function requestJson<T>(
   schema: z.ZodType<T>,
   options: RequestOptions = {},
 ): Promise<T> {
-  const url = buildApiUrl(path);
+  const url = buildProxyUrl(path);
   const authenticated = options.authenticated !== false;
-  const init: RequestInit = { ...options.init };
-  if (init.body !== undefined && !init.headers) {
-    // JSON bodies set their Content-Type by the caller helpers below.
-  }
-  const headers = buildHeaders(options, authenticated ? getAccessToken() : null);
+  const init: RequestInit = { ...options.init, credentials: "same-origin" };
+  const headers = buildHeaders(options);
   if (init.headers) Object.assign(headers, init.headers as Record<string, string>);
 
   let response = await doFetch(url, { ...init, headers });
-  if (response.status === 401 && authenticated && getRefreshToken()) {
-    // One rotation attempt, then retry once with the new access token.
+  if (response.status === 401 && authenticated) {
+    // One rotation attempt, then retry once with the new cookie.
     if (await refreshAccessToken()) {
-      const retryHeaders = buildHeaders(options, getAccessToken());
-      if (init.headers) Object.assign(retryHeaders, init.headers as Record<string, string>);
-      response = await doFetch(url, { ...init, headers: retryHeaders });
+      response = await doFetch(url, { ...init, headers });
     }
   }
 
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new ApiError(
-      `API request failed: ${response.status} ${response.statusText} for ${url}`,
-      response.status,
-      body || null,
-    );
+    await throwApiError(response, url);
   }
 
   if (response.status === 204) {
-    // No-content success (e.g. DELETE, logout with no body in some paths).
+    // No-content success (e.g. DELETE).
     return undefined as T;
   }
   const json: unknown = await response.json().catch(() => {
@@ -305,6 +564,69 @@ async function requestJson<T>(
     );
   }
   return parsed.data;
+}
+
+/** POST a FormData body (document upload, IO CSV import) and parse the JSON response. */
+async function requestForm<T>(
+  path: string,
+  form: FormData,
+  schema: z.ZodType<T>,
+  options: RequestOptions = {},
+): Promise<T> {
+  const url = buildProxyUrl(path);
+  const headers = buildHeaders(options);
+  let response = await doFetch(url, {
+    body: form,
+    credentials: "same-origin",
+    headers,
+    method: "POST",
+  });
+  if (response.status === 401 && options.authenticated !== false) {
+    if (await refreshAccessToken()) {
+      response = await doFetch(url, {
+        body: form,
+        credentials: "same-origin",
+        headers,
+        method: "POST",
+      });
+    }
+  }
+  if (!response.ok) {
+    await throwApiError(response, url);
+  }
+  const json: unknown = await response.json().catch(() => {
+    throw new ApiError(`API returned invalid JSON for ${url}`, response.status, null);
+  });
+  const parsed = schema.safeParse(json);
+  if (!parsed.success) {
+    throw new ApiError(
+      `API response did not match the expected schema for ${url}: ${parsed.error.message}`,
+      response.status,
+      null,
+    );
+  }
+  return parsed.data;
+}
+
+/** POST/GET a binary response (IO export CSV) and return it as a Blob. */
+async function requestBlob(
+  path: string,
+  options: RequestOptions = {},
+): Promise<Blob> {
+  const url = buildProxyUrl(path);
+  const init: RequestInit = { ...options.init, credentials: "same-origin" };
+  const headers = buildHeaders(options);
+  if (init.headers) Object.assign(headers, init.headers as Record<string, string>);
+  let response = await doFetch(url, { ...init, headers });
+  if (response.status === 401 && options.authenticated !== false) {
+    if (await refreshAccessToken()) {
+      response = await doFetch(url, { ...init, headers });
+    }
+  }
+  if (!response.ok) {
+    await throwApiError(response, url);
+  }
+  return response.blob();
 }
 
 function jsonBody(body: unknown): RequestInit {
@@ -325,13 +647,11 @@ export async function getAiHealth(): Promise<AiHealth> {
 }
 
 // -------------------------------------------------------------------- auth
-export async function login(email: string, password: string): Promise<TokenResponse> {
-  const data = await requestJson("/api/v1/auth/login", TokenResponseSchema, {
+export async function login(email: string, password: string): Promise<SessionResponse> {
+  return requestJson("/api/v1/auth/login", SessionResponseSchema, {
     authenticated: false,
     init: { method: "POST", ...jsonBody({ email, password }) },
   });
-  setTokens(data.access_token, data.refresh_token);
-  return data;
 }
 
 export async function register(
@@ -339,29 +659,26 @@ export async function register(
   fullName: string,
   password: string,
   organisationName?: string,
-): Promise<TokenResponse> {
+): Promise<SessionResponse> {
   const body: Record<string, string> = { email, full_name: fullName, password };
   if (organisationName) body.organisation_name = organisationName;
-  const data = await requestJson("/api/v1/auth/register", TokenResponseSchema, {
+  return requestJson("/api/v1/auth/register", SessionResponseSchema, {
     authenticated: false,
     init: { method: "POST", ...jsonBody(body) },
   });
-  setTokens(data.access_token, data.refresh_token);
-  return data;
 }
 
 export async function logout(): Promise<void> {
-  const refreshToken = getRefreshToken();
   try {
+    // The proxy reads the refresh token from its cookie and clears both
+    // cookies after forwarding the revocation to the backend.
     await requestJson("/api/v1/auth/logout", z.object({}).passthrough(), {
-      init: { method: "POST", ...jsonBody({ refresh_token: refreshToken ?? null }) },
+      init: { method: "POST" },
     });
   } catch {
     // Logout is best-effort: the server-side revocation may already have
-    // happened or the token may be expired — local tokens are cleared
-    // regardless so a stale token is never kept.
-  } finally {
-    clearTokens();
+    // happened or the token may be expired — the proxy clears the cookies
+    // regardless so a stale session is never kept.
   }
 }
 
@@ -369,17 +686,18 @@ export async function getMe(): Promise<MeResponse> {
   return requestJson("/api/v1/auth/me", MeResponseSchema);
 }
 
-export async function switchOrganisation(organisationId: string): Promise<TokenResponse> {
-  const data = await requestJson("/api/v1/auth/switch-organisation", TokenResponseSchema, {
+export async function switchOrganisation(organisationId: string): Promise<SessionResponse> {
+  return requestJson("/api/v1/auth/switch-organisation", SessionResponseSchema, {
     init: { method: "POST", ...jsonBody({ organisation_id: organisationId }) },
   });
-  setTokens(data.access_token, data.refresh_token);
-  return data;
 }
 
 // ------------------------------------------------------------ organisations
-export async function getOrganisations(): Promise<Organisation[]> {
-  return requestJson("/api/v1/organisations", z.array(OrganisationSchema));
+export async function getOrganisations(
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<Organisation>> {
+  return requestJson(`/api/v1/organisations${listParams(page, pageSize)}`, pageSchema(OrganisationSchema));
 }
 
 export async function createOrganisation(name: string): Promise<Organisation> {
@@ -401,10 +719,14 @@ export async function updateOrganisation(
   });
 }
 
-export async function listMemberships(organisationId: string): Promise<Membership[]> {
+export async function listMemberships(
+  organisationId: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<Membership>> {
   return requestJson(
-    `/api/v1/organisations/${encodeURIComponent(organisationId)}/memberships`,
-    z.array(MembershipSchema),
+    `/api/v1/organisations/${encodeURIComponent(organisationId)}/memberships${listParams(page, pageSize)}`,
+    pageSchema(MembershipSchema),
   );
 }
 
@@ -440,16 +762,26 @@ export async function removeMember(organisationId: string, membershipId: string)
   );
 }
 
-export async function listInvitations(organisationId: string): Promise<Invitation[]> {
+export async function listInvitations(
+  organisationId: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<Invitation>> {
   return requestJson(
-    `/api/v1/organisations/${encodeURIComponent(organisationId)}/invitations`,
-    z.array(InvitationSchema),
+    `/api/v1/organisations/${encodeURIComponent(organisationId)}/invitations${listParams(page, pageSize)}`,
+    pageSchema(InvitationSchema),
   );
 }
 
 // ----------------------------------------------------------------- projects
-export async function getProjects(organisationId?: string): Promise<Project[]> {
-  return requestJson("/api/v1/projects", z.array(ProjectSchema), { organisationId });
+export async function getProjects(
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<Project>> {
+  return requestJson(`/api/v1/projects${listParams(page, pageSize)}`, pageSchema(ProjectSchema), {
+    organisationId,
+  });
 }
 
 export async function createProject(
@@ -468,21 +800,401 @@ export async function getProject(projectId: string, organisationId?: string): Pr
   });
 }
 
+// --------------------------------------------------------------- dashboard
+export async function getDashboardSummary(organisationId?: string): Promise<DashboardSummary> {
+  return requestJson("/api/v1/dashboard/summary", DashboardSummarySchema, { organisationId });
+}
+
+// -------------------------------------------------------- buildings etc.
+export type BuildingInput = {
+  address?: string;
+  code?: string;
+  description?: string;
+  floor_area_m2?: number;
+  floors?: number;
+  name: string;
+};
+
+export async function listBuildings(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<Building>> {
+  return requestJson(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/buildings${listParams(page, pageSize)}`,
+    pageSchema(BuildingSchema),
+    { organisationId },
+  );
+}
+
+export async function createBuilding(
+  projectId: string,
+  input: BuildingInput,
+  organisationId?: string,
+): Promise<Building> {
+  return requestJson(`/api/v1/projects/${encodeURIComponent(projectId)}/buildings`, BuildingSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function updateBuilding(
+  buildingId: string,
+  patch: Partial<BuildingInput>,
+  organisationId?: string,
+): Promise<Building> {
+  return requestJson(`/api/v1/buildings/${encodeURIComponent(buildingId)}`, BuildingSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteBuilding(buildingId: string, organisationId?: string): Promise<void> {
+  await requestJson(`/api/v1/buildings/${encodeURIComponent(buildingId)}`, z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+export type SystemInput = {
+  building_id?: string | null;
+  code?: string;
+  description?: string;
+  name: string;
+  system_type?: string;
+};
+
+export async function listSystems(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<System>> {
+  return requestJson(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/systems${listParams(page, pageSize)}`,
+    pageSchema(SystemSchema),
+    { organisationId },
+  );
+}
+
+export async function createSystem(
+  projectId: string,
+  input: SystemInput,
+  organisationId?: string,
+): Promise<System> {
+  return requestJson(`/api/v1/projects/${encodeURIComponent(projectId)}/systems`, SystemSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function updateSystem(
+  systemId: string,
+  patch: Partial<SystemInput>,
+  organisationId?: string,
+): Promise<System> {
+  return requestJson(`/api/v1/systems/${encodeURIComponent(systemId)}`, SystemSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteSystem(systemId: string, organisationId?: string): Promise<void> {
+  await requestJson(`/api/v1/systems/${encodeURIComponent(systemId)}`, z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+export type EquipmentInput = {
+  building_id?: string | null;
+  code?: string;
+  description?: string;
+  equipment_type?: string;
+  location?: string;
+  manufacturer?: string;
+  model?: string;
+  name: string;
+  system_id: string;
+  tag?: string;
+};
+
+export async function listEquipment(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<Equipment>> {
+  return requestJson(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/equipment${listParams(page, pageSize)}`,
+    pageSchema(EquipmentSchema),
+    { organisationId },
+  );
+}
+
+export async function createEquipment(
+  projectId: string,
+  input: EquipmentInput,
+  organisationId?: string,
+): Promise<Equipment> {
+  return requestJson(`/api/v1/projects/${encodeURIComponent(projectId)}/equipment`, EquipmentSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function updateEquipment(
+  equipmentId: string,
+  patch: Partial<EquipmentInput>,
+  organisationId?: string,
+): Promise<Equipment> {
+  return requestJson(`/api/v1/equipment/${encodeURIComponent(equipmentId)}`, EquipmentSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteEquipment(equipmentId: string, organisationId?: string): Promise<void> {
+  await requestJson(`/api/v1/equipment/${encodeURIComponent(equipmentId)}`, z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+export type ControllerInput = {
+  building_id?: string | null;
+  code?: string;
+  controller_type?: string;
+  description?: string;
+  equipment_id?: string | null;
+  firmware_version?: string;
+  model?: string;
+  name: string;
+  network_address?: string;
+  system_id?: string | null;
+  vendor?: string;
+};
+
+export async function listControllers(
+  projectId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<Controller>> {
+  return requestJson(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/controllers${listParams(page, pageSize)}`,
+    pageSchema(ControllerSchema),
+    { organisationId },
+  );
+}
+
+export async function createController(
+  projectId: string,
+  input: ControllerInput,
+  organisationId?: string,
+): Promise<Controller> {
+  return requestJson(`/api/v1/projects/${encodeURIComponent(projectId)}/controllers`, ControllerSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+export async function updateController(
+  controllerId: string,
+  patch: Partial<ControllerInput>,
+  organisationId?: string,
+): Promise<Controller> {
+  return requestJson(`/api/v1/controllers/${encodeURIComponent(controllerId)}`, ControllerSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteController(controllerId: string, organisationId?: string): Promise<void> {
+  await requestJson(`/api/v1/controllers/${encodeURIComponent(controllerId)}`, z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+// --------------------------------------------------------------- documents
+export async function listDocuments(
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  filters: { project_id?: string; search?: string } = {},
+): Promise<Page<Document>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (filters.project_id) params.set("project_id", filters.project_id);
+  if (filters.search) params.set("search", filters.search);
+  return requestJson(`/api/v1/documents?${params.toString()}`, pageSchema(DocumentSchema), {
+    organisationId,
+  });
+}
+
+export async function getDocument(documentId: string, organisationId?: string): Promise<DocumentDetail> {
+  return requestJson(`/api/v1/documents/${encodeURIComponent(documentId)}`, DocumentDetailSchema, {
+    organisationId,
+  });
+}
+
+export async function updateDocument(
+  documentId: string,
+  patch: { description?: string | null; name?: string; project_id?: string | null },
+  organisationId?: string,
+): Promise<Document> {
+  return requestJson(`/api/v1/documents/${encodeURIComponent(documentId)}`, DocumentSchema, {
+    init: { method: "PATCH", ...jsonBody(patch) },
+    organisationId,
+  });
+}
+
+export async function deleteDocument(documentId: string, organisationId?: string): Promise<void> {
+  await requestJson(`/api/v1/documents/${encodeURIComponent(documentId)}`, z.void(), {
+    init: { method: "DELETE" },
+    organisationId,
+  });
+}
+
+export type DocumentUploadInput = {
+  description?: string;
+  file: File;
+  name?: string;
+  project_id?: string;
+};
+
+/**
+ * Multipart upload. A 409 means the exact bytes already exist as a
+ * different document in this organisation — the ApiError carries
+ * `details.existing_document_id` / `existing_document_name` and the
+ * caller surfaces "This file already exists as <name>".
+ */
+export async function uploadDocument(
+  input: DocumentUploadInput,
+  organisationId?: string,
+): Promise<Document> {
+  const form = new FormData();
+  form.append("file", input.file);
+  if (input.project_id) form.append("project_id", input.project_id);
+  if (input.name) form.append("name", input.name);
+  if (input.description) form.append("description", input.description);
+  return requestForm("/api/v1/documents", form, DocumentSchema, { organisationId });
+}
+
+export async function uploadRevision(
+  documentId: string,
+  file: File,
+  organisationId?: string,
+): Promise<DocumentRevision> {
+  const form = new FormData();
+  form.append("file", file);
+  return requestForm(
+    `/api/v1/documents/${encodeURIComponent(documentId)}/revisions`,
+    form,
+    DocumentRevisionSchema,
+    { organisationId },
+  );
+}
+
+/** Plain anchor href — the browser sends the httpOnly cookies with it. */
+export function getDocumentDownloadUrl(documentId: string): string {
+  return buildProxyUrl(`/api/v1/documents/${encodeURIComponent(documentId)}/download`);
+}
+
+export function getRevisionDownloadUrl(documentId: string, revisionId: string): string {
+  return buildProxyUrl(
+    `/api/v1/documents/${encodeURIComponent(documentId)}/revisions/${encodeURIComponent(revisionId)}/download`,
+  );
+}
+
 // --------------------------------------------------------------- IO points
-export async function getIoPoints(organisationId?: string, projectId?: string): Promise<IoPoint[]> {
-  if (projectId) {
-    return requestJson(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/io-points`,
-      z.array(IoPointSchema),
-      { organisationId },
-    );
-  }
-  return requestJson("/api/v1/io-points", z.array(IoPointSchema), { organisationId });
+export async function getIoPoints(
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+  projectId?: string,
+): Promise<Page<IoPoint>> {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page))),
+    page_size: String(Math.min(100, Math.max(1, Math.floor(pageSize)))),
+  });
+  if (projectId) params.set("project_id", projectId);
+  return requestJson(`/api/v1/io-points?${params.toString()}`, pageSchema(IoPointSchema), {
+    organisationId,
+  });
 }
 
 export async function getIoPointsForProject(
   projectId: string,
   organisationId?: string,
-): Promise<IoPoint[]> {
-  return getIoPoints(organisationId, projectId);
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<IoPoint>> {
+  return requestJson(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/io-points${listParams(page, pageSize)}`,
+    pageSchema(IoPointSchema),
+    { organisationId },
+  );
+}
+
+export async function createIoPoint(
+  projectId: string,
+  input: {
+    description?: string;
+    engineering_unit?: string;
+    is_critical?: boolean;
+    name: string;
+    point_type?: string;
+    signal_type?: string;
+    tag?: string;
+  },
+  organisationId?: string,
+): Promise<IoPoint> {
+  return requestJson(`/api/v1/projects/${encodeURIComponent(projectId)}/io-points`, IoPointSchema, {
+    init: { method: "POST", ...jsonBody(input) },
+    organisationId,
+  });
+}
+
+/** CSV template download — plain anchor href through the proxy. */
+export function getIoTemplateUrl(): string {
+  return buildProxyUrl("/api/v1/io-points/template");
+}
+
+/**
+ * CSV import (multipart). XLSX is NOT implemented by the backend — the UI
+ * must say so and only accept `.csv`. Returns per-row errors without
+ * failing the whole file.
+ */
+export async function importIoPoints(file: File, organisationId?: string): Promise<ImportSummary> {
+  const form = new FormData();
+  form.append("file", file);
+  return requestForm("/api/v1/io-points/import", form, ImportSummarySchema, { organisationId });
+}
+
+/** CSV export (POST, optional project filter) — returns the file as a Blob. */
+export async function exportIoPoints(
+  projectId?: string,
+  organisationId?: string,
+): Promise<Blob> {
+  return requestBlob("/api/v1/io-points/export", {
+    init: { method: "POST", ...jsonBody({ project_id: projectId ?? null }) },
+    organisationId,
+  });
+}
+
+/** JSON validation: returns per-row issues for the given rows. */
+export async function validateIoPoints(
+  rows: Record<string, unknown>[],
+  projectId?: string,
+  organisationId?: string,
+): Promise<ValidateResponse> {
+  return requestJson("/api/v1/io-points/validate", ValidateResponseSchema, {
+    init: { method: "POST", ...jsonBody({ project_id: projectId ?? null, rows }) },
+    organisationId,
+  });
 }

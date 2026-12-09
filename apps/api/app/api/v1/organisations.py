@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit
 from app.core.database import get_db
+from app.core.pagination import Page, paginate, paginate_list
 from app.core.security import ROLES, TenantContext, get_current_user, resolve_tenant
 from app.core.tokens import user_organisations
 from app.models.auth import Invitation
@@ -91,7 +92,7 @@ def create_organisation(
     return org
 
 
-@router.get("", response_model=list[OrganisationRead])
+@router.get("", response_model=Page[OrganisationRead])
 def list_organisations(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -103,8 +104,7 @@ def list_organisations(
     orgs = [o for o in orgs if o.deleted_at is None]
     if search:
         orgs = [o for o in orgs if search.lower() in o.name.lower()]
-    start = (page - 1) * page_size
-    return orgs[start : start + page_size]
+    return paginate_list(orgs, page, page_size)
 
 
 @router.get("/{org_id}", response_model=OrganisationRead)
@@ -143,17 +143,24 @@ def delete_organisation(org_id: str, user: User = Depends(get_current_user), db:
 
 
 # ------------------------------------------------------------- memberships
-@router.get("/{org_id}/memberships", response_model=list[MembershipRead])
-def list_memberships(org_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@router.get("/{org_id}/memberships", response_model=Page[MembershipRead])
+def list_memberships(
+    org_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+):
     ctx = _member_org_ctx(org_id, user, db)
-    rows = (
+    q = (
         db.query(Membership)
         .filter_by(organisation_id=ctx.organisation_id)
         .filter(Membership.deleted_at.is_(None))
         .order_by(Membership.created_at)
-        .all()
     )
-    return [_membership_with_user(db, m) for m in rows]
+    envelope = paginate(q, page, page_size)
+    envelope["items"] = [_membership_with_user(db, m) for m in envelope["items"]]
+    return envelope
 
 
 @router.post("/{org_id}/memberships", response_model=MembershipRead, status_code=201)
@@ -216,16 +223,22 @@ def invite_member(
     return _membership_with_user(db, membership)
 
 
-@router.get("/{org_id}/invitations", response_model=list[InvitationRead])
-def list_invitations(org_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@router.get("/{org_id}/invitations", response_model=Page[InvitationRead])
+def list_invitations(
+    org_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+):
     ctx = _member_org_ctx(org_id, user, db)
     ctx.require_roles("owner", "admin")
-    return (
+    q = (
         db.query(Invitation)
         .filter_by(organisation_id=ctx.organisation_id)
         .order_by(Invitation.created_at.desc())
-        .all()
     )
+    return paginate(q, page, page_size)
 
 
 @router.get("/{org_id}/memberships/{membership_id}", response_model=MembershipRead)

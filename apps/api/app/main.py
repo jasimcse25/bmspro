@@ -2,13 +2,28 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1 import ai, auth, health, io_points, organisations, projects, users
+from app.api.v1 import (
+    ai,
+    audit,
+    auth,
+    buildings,
+    controllers,
+    dashboard,
+    documents,
+    equipment,
+    health,
+    io_points,
+    organisations,
+    projects,
+    systems,
+    users,
+)
 from app.core.config import get_settings
 from app.core.errors import install_error_handlers
 
 settings = get_settings()
 
-app = FastAPI(title=settings.app_name, version="0.2.0", description="BMS Engineering Pro AI API (Phase 1)")
+app = FastAPI(title=settings.app_name, version="0.3.0", description="BMS Engineering Pro AI API (Phase 2 — backend)")
 
 install_error_handlers(app)
 
@@ -23,7 +38,14 @@ app.add_middleware(
 app.include_router(health.router)
 app.include_router(organisations.router, prefix="/api/v1")
 app.include_router(projects.router, prefix="/api/v1")
+app.include_router(buildings.router, prefix="/api/v1")
+app.include_router(systems.router, prefix="/api/v1")
+app.include_router(equipment.router, prefix="/api/v1")
+app.include_router(controllers.router, prefix="/api/v1")
 app.include_router(io_points.router, prefix="/api/v1")
+app.include_router(documents.router, prefix="/api/v1")
+app.include_router(dashboard.router, prefix="/api/v1")
+app.include_router(audit.router, prefix="/api/v1")
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(users.router, prefix="/api/v1")
 app.include_router(ai.router, prefix="/api/v1")
@@ -36,4 +58,4 @@ def root():
 
 @app.get("/api/v1/version")
 def version():
-    return {"api_version": "v1", "app_version": "0.2.0", "schema_version": "0002"}
+    return {"api_version": "v1", "app_version": "0.3.0", "schema_version": "0003"}

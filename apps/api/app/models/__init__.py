@@ -1,8 +1,13 @@
 from app.models.auth import AuditRecord, Invitation, RefreshToken
 from app.models.base import Base, TimestampedBase
+from app.models.building import Building
+from app.models.controller import Controller
+from app.models.document import Document, DocumentRevision
+from app.models.equipment import Equipment
 from app.models.io_point import IoPoint
 from app.models.organisation import Organisation
 from app.models.project import Project
+from app.models.system import System
 from app.models.user import Membership, User
 
 __all__ = [
@@ -12,6 +17,12 @@ __all__ = [
     "User",
     "Membership",
     "Project",
+    "Building",
+    "System",
+    "Equipment",
+    "Controller",
+    "Document",
+    "DocumentRevision",
     "IoPoint",
     "RefreshToken",
     "Invitation",

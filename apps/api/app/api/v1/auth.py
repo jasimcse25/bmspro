@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.core.audit import write_audit
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.rate_limit import login_limiter, register_limiter
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -71,11 +72,14 @@ def _client_ip(request: Request) -> str | None:
 
 @router.post("/register", response_model=TokenResponse, status_code=201)
 def register(payload: RegisterRequest, request: Request, db: Session = Depends(get_db)):
+    # Phase 2 rate limit: 10/hour per IP (TENANT_SECURITY_DESIGN §5.3).
+    settings = get_settings()
+    ip = _client_ip(request) or "unknown"
+    register_limiter.check(f"register:ip:{ip}", settings.register_rate_limit_per_hour, 3600)
     email = payload.email.strip().lower()
     existing = db.query(User).filter_by(email=email).first()
     if existing is not None and existing.status == "active" and existing.hashed_password:
         raise HTTPException(status_code=409, detail="An account with this email already exists")
-    settings = get_settings()
     if len(payload.password) < settings.password_min_length:
         raise HTTPException(
             status_code=400,
@@ -124,7 +128,14 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
 
 @router.post("/login", response_model=TokenResponse)
 def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)):
+    # Phase 2 rate limit: 5 attempts/minute per IP AND per account
+    # (TENANT_SECURITY_DESIGN §5.3). Counts every attempt, success or
+    # failure; exceeding either dimension returns 429.
+    settings = get_settings()
+    ip = _client_ip(request) or "unknown"
     email = payload.email.strip().lower()
+    login_limiter.check(f"login:ip:{ip}", settings.login_rate_limit_per_minute, 60)
+    login_limiter.check(f"login:email:{email}", settings.login_rate_limit_per_minute, 60)
     user = db.query(User).filter_by(email=email).first()
     if user is None or not verify_password(payload.password, user.hashed_password):
         write_audit(db, action="login", resource_type="user", details={"event": "login_failed", "email": email},

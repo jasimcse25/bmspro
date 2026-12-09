@@ -6,8 +6,11 @@ Enterprise Private Cloud editions from a single shared codebase.
 **Status: Phase 1 complete — real JWT auth, organisations, memberships and
 tenant isolation implemented and verified locally (SQLite only; Postgres/RLS
 execution, Docker Compose and CI are still unverified — see
-[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)). Phase 2 has NOT
-started.**
+[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)). Phase 2 backend is
+done and the Phase 2 frontend is done (dashboard, entities, documents, IO
+import/export/validation, pagination envelope, httpOnly-cookie token storage)
+and verified locally against the same SQLite backend; Phase 2 as a whole is
+NOT marked complete — the coordinator finishes it.**
 
 ## What it is
 
@@ -92,34 +95,44 @@ npm install
 npm run dev                   # http://localhost:3000
 ```
 
-## What is real vs demo (Phase 1 — read this first)
+## What is real vs demo (Phase 2 — read this first)
 
 - **Real:** FastAPI app with health endpoints, real JWT auth (register /
   login / logout / refresh with rotation / me / switch-organisation, bcrypt,
-  15-minute access tokens), organisation + membership CRUD with RBAC and
+  15-minute access tokens, rate limits on login/register — 429 with
+  `Retry-After`), organisation + membership CRUD with RBAC and
   last-owner protection, project and IO-point CRUD scoped to the active
-  organisation (cross-org ids → 404, unauthenticated → 401), tenant-isolation
+  organisation (cross-org ids → 404, unauthenticated → 401),
+  buildings/systems/equipment/controllers CRUD, document upload/revisions/
+  download with SHA-256 duplicate detection (409 `duplicate_document`),
+  IO CSV import/export/validation (CSV only — XLSX is not implemented),
+  dashboard summary counts + recent activity, tenant-isolation
   tests, AI gateway interface + provider skeletons, Alembic migrations 0001
-  + 0002 (refresh tokens, invitations, audit, RLS policies), Next.js pages
-  with real login, auth context, protected routes, organisation switcher and
-  live project/IO/settings data, typed Zod API client, Vitest + Playwright
-  smoke tests, CI workflow (incl. a Playwright smoke job).
-- **Demo / labelled as such:** dashboard, project and IO-list data fall back
-  to clearly-labelled DEMO data only when the API is unreachable; the
-  documents page is still a demo listing (documents API is Phase 2).
-- **Not implemented yet (honest placeholders):** document upload/revisions
-  (Phase 2), rate limits on auth endpoints (Phase 2), password reset and
-  account lockout, refresh-token-family reuse detection, `FORCE RLS` for the
-  application role (Phase 6 hardening).
+  + 0002 + 0003 (refresh tokens, invitations, audit, RLS policies, Phase 2
+  entities/documents), Next.js pages with real login, auth context,
+  protected routes, organisation switcher and live dashboard/project/
+  document/IO/settings data, typed Zod API client with the pagination
+  envelope, Vitest + Playwright smoke + live tests, CI workflow (incl. a
+  Playwright smoke job).
+- **Demo / labelled as such:** the clearly-labelled DEMO fixtures in
+  `apps/web/lib/demo-data.ts` are no longer rendered by any page — pages
+  show an honest error when the API cannot be reached instead of demo data.
+  The landing page is marketing copy, not data.
+- **Not implemented yet (honest placeholders):** XLSX IO import (CSV only),
+  password reset and account lockout, refresh-token-family reuse detection,
+  `FORCE RLS` for the application role (Phase 6 hardening).
 - **Not configured:** no AI provider credentials are set; `/api/v1/ai/health`
   honestly reports all providers as `not_configured`, and provider adapters
   raise `NotConfiguredError` instead of making calls.
-- **Known deviation:** tokens are stored in `localStorage`, not in an
-  httpOnly cookie (see `IMPLEMENTATION_STATUS.md`); list endpoints return
-  bare JSON arrays, not the pagination envelope in `API_SPECIFICATION.md` §3.
+- **Token storage:** access + refresh tokens are stored in httpOnly cookies
+  (`bmspro_access` / `bmspro_refresh`) set by the Next.js API proxy
+  (`apps/web/app/api/proxy/[...path]/route.ts`); the browser never holds a
+  token and nothing is kept in `localStorage` (see `IMPLEMENTATION_STATUS.md`).
+  Document storage is the backend's local filesystem — S3 is NOT live.
 
-Tenant scoping: every tenant request needs a `Bearer` JWT. The active
-organisation comes from the token's `org_id` claim (switch via
+Tenant scoping: every tenant request is authenticated by the session (the
+proxy forwards the cookie-stored access token as a `Bearer` JWT to FastAPI).
+The active organisation comes from the token's `org_id` claim (switch via
 `POST /api/v1/auth/switch-organisation`); `X-Organisation-Id` is only an
 organisation *selection* within an authenticated session, never
 authentication — the interim header-as-auth was removed in Phase 1.

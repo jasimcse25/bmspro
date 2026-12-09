@@ -22,6 +22,15 @@ test("unauthenticated /dashboard redirects to /login", async ({ page }) => {
   await expect(page.getByText("Sign in", { exact: true }).first()).toBeVisible();
 });
 
+test("unauthenticated /documents, /io-list and project detail redirect to /login", async ({ page }) => {
+  await page.goto("/documents");
+  await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/io-list");
+  await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/projects/some-project-id");
+  await expect(page).toHaveURL(/\/login$/);
+});
+
 test("unauthenticated /settings and /projects redirect to /login", async ({ page }) => {
   await page.goto("/settings");
   await expect(page).toHaveURL(/\/login$/);
