@@ -111,22 +111,31 @@ One build bug found and fixed: Next 15 `params` is a `Promise`, so
   against live APIs.
 - Playwright is not yet set up (Phase 1).
 
-## Gaps / blockers / follow-ups
+## Published to GitHub — 2026-12-09
 
-1. **Nothing has been pushed to GitHub.** The local tree in
-   `~/workspace/bmspro` is not a git repo (no remote configured here).
-   Parent action: `git init` (or clone the existing empty
-   `jasimcse25/bmspro`), add remote, push `main`. The target repo is public
-   and currently contains only a `# bmspro` README on `main`.
-2. **First Docker Compose run is unverified** — run `docker compose up
-   --build` on a Docker host and confirm db/api/web/nginx all become healthy.
-3. **Phase 0 gate open questions** (see `docs/FINAL_ARCHITECTURE.md` § open
-   questions and `docs/IMPLEMENTATION_ROADMAP.md` gate): confirm the HLC
-   definition before Phase 3; confirm the `membership_role` enum vs separate
-   roles table; confirm hosting choice for SaaS.
-4. **What Md needs to do:** nothing yet. Review this Phase 0 report and
-   approve (or request changes) before Phase 1 starts. No credentials, API
-   keys, or accounts are needed from Md at this stage.
+- **Repo:** https://github.com/jasimcse25/bmspro (`main`)
+- **Phase 0 snapshot commit:** `815dffa21c60c85cbbd0670bc4443bb47825a2ea`
+  ("Phase 0: architecture docs + verified web foundation"), 98 files.
+  Head after cleanup of write-test files: `7533dc9536bc4007652f8d53f572105fae24fdbc`.
+  Verified on GitHub: all 7 docs in `docs/`, `apps/web`, `apps/api`,
+  `docker-compose.yml`, `README.md` present; no test files remain.
+- **One file could NOT be pushed via the GitHub API:** `.github/workflows/ci.yml`.
+  GitHub returns 403 for workflow files via the API without workflow scope
+  (verified: the same file fails via both push_files and
+  create_or_update_file, while all other files push fine). Add it from the
+  local copy via the GitHub web UI (Add file → Create new file →
+  `.github/workflows/ci.yml`, paste the local content) — then CI will run.
+  Until then, CI has not run.
+- **First Docker Compose run is unverified** — run `docker compose up
+  --build` on a Docker host and confirm db/api/web/nginx all become healthy.
+- **Phase 0 gate open questions** (see `docs/FINAL_ARCHITECTURE.md` § open
+  questions and `docs/IMPLEMENTATION_ROADMAP.md` gate): confirm the HLC
+  definition before Phase 3; confirm the `membership_role` enum vs separate
+  roles table; confirm hosting choice for SaaS.
+- **What Md needs to do:** (1) add `.github/workflows/ci.yml` via the GitHub
+  web UI (1 minute, see above) if he wants CI; (2) review this Phase 0 report
+  and approve (or request changes) before Phase 1 starts. No credentials,
+  API keys, or accounts are needed from Md at this stage.
 
 ## Phase 1 — NOT STARTED (awaiting approval)
 
