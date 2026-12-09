@@ -1264,3 +1264,12 @@ Phase 3 review passes. Nothing in Phase 4 has been built.
   commit. Parent independently re-verified before pushing: backend pytest
   **62 passed**, Alembic head `0003`, frontend `tsc --noEmit` clean,
   Vitest **37/37**.
+
+## Published to GitHub — Phase 3 (2026-12-09)
+
+- **Phase 3 snapshot commit:** `f0a6a5c3ee55891457bd0a2cc0555213744836fd`
+  (180 files, `.github/workflows/ci.yml` excluded — API 403 for workflow
+  files, as in Phases 0–2). Verified on GitHub: migration `0004`,
+  `IMPLEMENTATION_STATUS.md` present at that commit. Parent independently
+  re-verified before pushing: backend pytest **117 passed**, Alembic head
+  `0004`, frontend `tsc --noEmit` clean, Vitest **57/57**.
