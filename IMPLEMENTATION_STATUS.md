@@ -2807,3 +2807,19 @@ remains.
   AND on real PostgreSQL 16.16 (scratch DB owned by the non-superuser
   `bmspro` user, 0001→0007 clean, 39 tables), frontend `tsc --noEmit`
   clean, Vitest **102/102**.
+
+## Published to GitHub — Phase 6 (2026-12-09) — PROJECT COMPLETE
+
+- **Phase 6 snapshot commit:** `841f7e7977fee6f20f1edb88396f426e7dbed084`
+  (265 files, `.github/workflows/ci.yml` excluded — API 403 for workflow
+  files, as in Phases 0–5 — and `apps/api/.env` excluded, gitignored).
+  Verified on GitHub: migration `0008`, `IMPLEMENTATION_STATUS.md`
+  present at that commit. Parent independently re-verified before
+  pushing: backend pytest **184 passed, 4 skipped**, Alembic head `0008`
+  on SQLite AND on real PostgreSQL 16.16 (scratch DB owned by the
+  non-superuser `bmspro` user, 0001→0008 clean, 44 tables), frontend
+  `tsc --noEmit` clean, Vitest **120/120**.
+- All six phases (0–6) are complete per roadmap §8. Remaining open items
+  for Md are listed in the coordinator reconciliation section above
+  (billing provider choice, hosting choice / live deployment, `pip-audit`
+  findings, evidence-upload decision, AI fallback provider list).
