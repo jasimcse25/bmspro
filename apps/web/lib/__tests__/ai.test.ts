@@ -20,6 +20,7 @@ import {
   AiSessionSchema,
   AiUsageRecordSchema,
   ApiError,
+  AiHealthSchema,
   ControlSequenceSchema,
   createAiSession,
   getAiSessionUsage,
@@ -319,5 +320,18 @@ describe("AI session client calls", () => {
     expect(legacyProviderHealthy({ status: "not_configured" })).toBe(false);
     expect(legacyProviderHealthy({ configured: false, status: "configured" })).toBe(false);
     expect(legacyProviderHealthy(undefined)).toBe(false);
+  });
+
+  it("parses the real /ai/health response shape (coordinator fix, Phase 6)", () => {
+    // Live response: {status, default_provider, providers: {name: {status, model}}}.
+    // The strict schema previously required `configured: boolean`, which the
+    // endpoint never returns, so getAiHealth() failed validation live.
+    const parsed = AiHealthSchema.parse({
+      status: "no_providers_configured",
+      default_provider: "gemini",
+      providers: { gemini: { status: "not_configured", model: "gemini-3.5-flash-lite" } },
+    });
+    expect(parsed.providers?.gemini?.status).toBe("not_configured");
+    expect(parsed.default_provider).toBe("gemini");
   });
 });

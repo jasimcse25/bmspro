@@ -934,30 +934,129 @@ One row per provider call within a session (a session may retry or fall back, pr
 
 ---
 
-## 13. Billing Tables
+## 13. Billing Tables (Phase 6 — implemented 2026-12-09)
 
-### 13.1 `subscription_records`
+The Phase 0 sketch called the subscription table
+`subscription_records`; the implemented table is **`subscriptions`**
+(migration 0008, `apps/api/app/models/billing.py`). The plan
+catalogue is a real table, `subscription_plans`, seeded by the
+migration with the four plans in §13.2. **No card data, no payment
+tokens, no payment-provider secrets are stored in this database.**
+The billing provider is a stub (`BILLING_PROVIDER=stub`,
+`IBillingProvider` in `app/billing/__init__.py`) — no live billing
+provider has been chosen by Md; see `IMPLEMENTATION_STATUS.md`
+Phase 6.
+
+### 13.1 `subscription_plans` (global catalogue — no tenant rows)
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `key` | TEXT | `NOT NULL UNIQUE` — `trial`, `starter`, `professional`, `enterprise` |
+| `name` | TEXT | `NOT NULL` — display name |
+| `seats` | INTEGER | `NOT NULL` — included seats |
+| `max_projects` | INTEGER | `NOT NULL` |
+| `max_io_points` | INTEGER | `NOT NULL` |
+| `ai_calls_per_month` | INTEGER | `NOT NULL` — AI calls/month/org (gateway quota) |
+| `is_active` | BOOLEAN | `NOT NULL DEFAULT TRUE` (Python-side default only; no text `"0"`/`"1"` server default — the Phase 4 bug) |
+| `created_at` / `updated_at` | — | As §1.1; no soft-delete, no `organisation_id` |
+
+**RLS exception:** `subscription_plans` is the one table with RLS
+deliberately NOT enabled — it is a global catalogue with no tenant
+rows, so there is nothing to scope (recorded in migration 0008).
+
+### 13.2 Plan limits (seeded by migration 0008)
+
+| Plan | Seats | Projects | IO points | AI calls/month |
+|---|---|---|---|---|
+| `trial` | 3 | 5 | 500 | 100 |
+| `starter` | 5 | 5 | 1,000 | 500 |
+| `professional` | 25 | 25 | 10,000 | 5,000 |
+| `enterprise` | 100 | 100 | 100,000 | 50,000 |
+
+Trial is 14 days, created lazily on first read (`GET
+/billing/subscriptions` creates the trial row when none exists).
+Limits are enforced server-side (`app/core/entitlements.py`):
+exceeding a limit returns `403 entitlement_required`. The trial
+project limit (5, not 2) was set so the trial does not break the
+existing pagination tests, which create 3 projects per organisation.
+
+### 13.3 `subscriptions`
 
 | Column | Type | Constraints / Notes |
 |---|---|---|
 | `id` | UUID | PK |
 | `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
-| `plan` | TEXT | `NOT NULL` — e.g. `starter`, `professional`, `enterprise` (plan catalogue is a Phase 6 decision) |
-| `status` | `subscription_status` | `NOT NULL DEFAULT 'trialing'` |
-| `seats` | INTEGER | NULL, `CHECK (seats IS NULL OR seats > 0)` |
+| `plan_key` | TEXT → `subscription_plans(key)` | `NOT NULL` — the plan is a FK to the catalogue, not a free-text field |
+| `status` | `subscription_status` | `NOT NULL DEFAULT 'trialing'` — `trialing`, `active`, `past_due`, `cancelled` |
+| `seats` | INTEGER | NULL, `CHECK (seats IS NULL OR seats > 0)` — purchased seats override the plan default when set |
 | `current_period_start` / `current_period_end` | TIMESTAMPTZ | NULL |
-| `trial_ends_at` | TIMESTAMPTZ | NULL |
+| `trial_ends_at` | TIMESTAMPTZ | NULL — 14 days from the lazy trial creation |
 | `cancelled_at` | TIMESTAMPTZ | NULL |
-| `external_subscription_id` | TEXT | NULL — id in the payment provider (Phase 6); NULL before then |
+| `external_subscription_id` | TEXT | NULL — id in the payment provider; NULL while the stub is the only provider |
 | `external_customer_id` | TEXT | NULL |
 | `metadata` | JSONB | `NOT NULL DEFAULT '{}'::jsonb` |
 | `created_at` / `updated_at` / `created_by` | — | As §1.1 |
 | `deleted_at` | TIMESTAMPTZ | NULL — soft-delete: **no** (subscription history is retained; status changes mark cancellation/expiry) |
 
-**Constraints:** At most one record per organisation with `status IN ('trialing','active','past_due')` — enforced by a partial unique index `UNIQUE (organisation_id) WHERE status IN ('trialing','active','past_due')`.
-**Indexes:** `idx_subscriptions_org (organisation_id)`, `idx_subscriptions_status (status)`.
+**Constraints:** At most one live record per organisation — enforced
+by a partial unique index `UNIQUE (organisation_id) WHERE status IN
+('trialing','active','past_due')`.
+**Indexes:** `idx_subscriptions_org (organisation_id)`,
+`idx_subscriptions_status (status)`.
 
-> Payment processing itself is a Phase 6 concern. No card data, no payment tokens, and no payment-provider secrets are stored in this database. See `FINAL_ARCHITECTURE.md` §16 and `IMPLEMENTATION_ROADMAP.md` Phase 6.
+## 13A. Deployment Configs and Edge Connectors (Phase 6)
+
+### 13A.1 `deployment_configs`
+
+One active deployment config per organisation (partial unique index
+`UNIQUE (organisation_id) WHERE deleted_at IS NULL`).
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `edition` | TEXT | `NOT NULL` — `saas` or `enterprise` |
+| `database_ref` | TEXT | NULL — **resource name only, never a connection string or secret** (validated by the API: rejects `://`, `=`, `sk-`, `ghp_`, `AKIA`, `password`/`secret`/`token`/`bearer`, spaces) |
+| `storage_bucket_ref` | TEXT | NULL — name only, same validation |
+| `redis_ref` | TEXT | NULL — name only, same validation |
+| `ai_credentials_ref` | TEXT | NULL — name only, same validation |
+| `backup_schedule_cron` | TEXT | NULL — 5-field cron, validated server-side |
+| `backup_retention_days` | INTEGER | NULL |
+| `notes` | TEXT | NULL |
+| `created_at` / `updated_at` / `created_by` / `deleted_at` | — | As §1.1 (soft-delete) |
+
+### 13A.2 `edge_connectors` (registration only — no live device path)
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `name` | TEXT | `NOT NULL` |
+| `status` | TEXT | `NOT NULL DEFAULT 'registered'` — `registered`, `active`, `offline`, `revoked` |
+| `outbound_only` | BOOLEAN | `NOT NULL DEFAULT TRUE` |
+| `read_only` | BOOLEAN | `NOT NULL DEFAULT TRUE` |
+| `allowlist` | JSON | `NOT NULL DEFAULT '[]'` — entries are `domain:action` strings, e.g. `bacnet:read` |
+| `last_seen_at` | TIMESTAMPTZ | NULL — set by the health-report endpoint |
+| `last_health` | JSON | NULL — last health payload |
+| `created_at` / `updated_at` / `created_by` / `deleted_at` | — | As §1.1 (soft-delete; delete revokes) |
+
+### 13A.3 `edge_connector_commands`
+
+Commands are **stored only** — nothing in the server executes them
+(no connector exists yet). A command to a read-only connector is
+rejected (`403`), as is a command outside the connector's allowlist
+(`403`).
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| `id` | UUID | PK |
+| `organisation_id` | UUID → `organisations(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `edge_connector_id` | UUID → `edge_connectors(id)` | `NOT NULL`, `ON DELETE CASCADE` |
+| `command` | TEXT | `NOT NULL` |
+| `payload` | JSON | NULL |
+| `status` | TEXT | `NOT NULL DEFAULT 'pending'` — `pending`, `acknowledged`, `rejected`, `completed` |
+| `created_at` / `updated_at` / `created_by` | — | As §1.1; no soft-delete |
 
 ---
 
@@ -1177,6 +1276,8 @@ deliberately NOT enabled, same reason as 0002–0005.
 
 ### 15.6 Phase 5 implementation — migration 0007 (`0007_phase5_siemens_desigo_graphics_alarms_trends_qaqc_handover`, 2026-12-09)
 
+Migration 0007 is the Phase 5 migration.
+
 Migration 0007 is the Phase 5 migration. It is linear (`0006` →
 `0007`, reversible `downgrade()` implemented) and verified against
 SQLite **and** real PostgreSQL 16.16 (see `IMPLEMENTATION_STATUS.md` —
@@ -1217,6 +1318,59 @@ RLS *execution* (enforcement as a non-owner role, T-11/T-12) is still
 not verified — the Postgres checks ran as the table owner, which
 bypasses RLS without `FORCE RLS`; application-level
 `organisation_id` filtering remains the enforced isolation.
+
+---
+
+### 15.7 Phase 6 implementation — migration 0008 (`0008_phase6_billing_deployment_edge`, 2026-12-09)
+
+Migration 0008 is the Phase 6 migration. It is linear (`0007` →
+`0008`, reversible `downgrade()` implemented) and verified against
+SQLite **and** real PostgreSQL 16.16 (see `IMPLEMENTATION_STATUS.md`
+— scratch DB, 0001→0008 clean, head `0008`, 44 tables on SQLite;
+plans seeded: 4 rows).
+
+New tables (all UUID PKs, `created_at`/`updated_at`, `created_by`):
+
+| Table | Purpose | Key columns |
+|---|---|---|
+| `subscription_plans` | Global plan catalogue (no tenant rows) | `key` UNIQUE, `name`, `seats`, `max_projects`, `max_io_points`, `ai_calls_per_month`, `is_active` |
+| `subscriptions` | Org subscription (see §13.3) | `organisation_id`, `plan_key` FK → `subscription_plans(key)`, `status`, `seats`, `trial_ends_at`, `cancelled_at`, `external_*_id`, `metadata` JSONB |
+| `deployment_configs` | Per-org deployment config (see §13A.1) | `organisation_id`, `edition`, `*_ref` name-only refs, `backup_schedule_cron`, `backup_retention_days`, `notes`; soft-delete |
+| `edge_connectors` | Edge Connector registration (see §13A.2) | `organisation_id`, `name`, `status`, `outbound_only`/`read_only` (default TRUE), `allowlist` JSON, `last_seen_at`, `last_health`; soft-delete |
+| `edge_connector_commands` | Stored commands, never executed (see §13A.3) | `organisation_id`, `edge_connector_id`, `command`, `payload` JSON, `status` |
+
+Partial unique indexes: `subscriptions (organisation_id) WHERE
+status IN ('trialing','active','past_due')` (one live subscription
+per org) and `deployment_configs (organisation_id) WHERE deleted_at
+IS NULL` (one active config per org). Booleans use `sa.true()`
+server defaults or Python-side defaults only — no `sa.text("0")` /
+`sa.text("1")` anywhere (repo-wide grep, see
+`IMPLEMENTATION_STATUS.md` Phase 6).
+
+RLS enabled in 0008 (Postgres only; the SQL is skipped on SQLite)
+on the four organisation-scoped tables (one tenant policy each,
+same shape as 0002–0007): `subscriptions`, `deployment_configs`,
+`edge_connectors` directly, and `edge_connector_commands`
+(direct `organisation_id`). `subscription_plans` is the documented
+RLS exception (global catalogue, §13.1). `FORCE RLS` is deliberately
+NOT enabled — see the Phase 6 decision in
+`TENANT_SECURITY_DESIGN.md` §4.2.
+
+RLS *execution* (T-11/T-12) was **verified on real PostgreSQL 16
+in Phase 6** — see `IMPLEMENTATION_STATUS.md` Phase 6 and
+`scripts/rls_smoke_test.sql` / `tests/test_rls_postgres.py`.
+Key result: enforcement only applies to a **non-owner** role.
+Tables created by Alembic as the `bmspro` role are owned by
+`bmspro`, and the owner bypasses RLS — so the verified setup runs
+migrations as the `postgres` (migration) role and checks as
+`bmspro` with `SET ROLE` + `app.current_organisation_id`. A
+second Phase 6 finding: a session that explicitly sets the RLS
+variable to `''` errors (`invalid input syntax for type uuid`)
+inside the policy cast, while a session that never sets it sees 0
+rows (fail closed). The app never sets `''` (`resolve_tenant`
+raises before calling `set_tenant_context` with no org), so this
+does not affect runtime; a future hardening fix is
+`NULLIF(current_setting(...), '')::uuid` in the policies.
 
 ---
 

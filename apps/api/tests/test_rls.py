@@ -3,7 +3,7 @@
 Postgres is not available in this VM, so RLS *execution* (T-11/T-12
 against a real Postgres 16) is NOT verified here — see
 IMPLEMENTATION_STATUS.md. What this module does verify:
-- migration 0007 exists, is linear (0001 -> ... -> 0007), and applies cleanly
+- migration 0008 exists, is linear (0001 -> ... -> 0008), and applies cleanly
   against SQLite (upgrade + downgrade + upgrade);
 - the migration file contains the RLS enablement + one policy per
   tenant table, with the fail-closed `current_setting(...) <> ''` guard;
@@ -27,6 +27,7 @@ MIGRATION_0004 = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "vers
 MIGRATION_0005 = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0005_phase4_hlc_hot_loop_check.py"
 MIGRATION_0006 = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0006_phase4_testing_hvac_protocols_reports.py"
 MIGRATION_0007 = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0007_phase5_siemens_desigo_graphics_alarms_trends_qaqc_handover.py"
+MIGRATION_0008 = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0008_phase6_billing_deployment_edge.py"
 API_DIR = pathlib.Path(__file__).resolve().parents[1]
 ALEMBIC_BIN = API_DIR / ".venv" / "bin" / "alembic"
 
@@ -52,6 +53,7 @@ def test_migration_0002_exists_and_is_linear():
     m5 = MIGRATION_0005.read_text()
     m6 = MIGRATION_0006.read_text()
     m7 = MIGRATION_0007.read_text()
+    m8 = MIGRATION_0008.read_text()
     assert re.search(r'^revision = "0001"', m1, re.M) and 'down_revision = None' in m1
     assert re.search(r'^revision = "0002"', m2, re.M)
     assert re.search(r'^down_revision = "0001"', m2, re.M)
@@ -65,9 +67,11 @@ def test_migration_0002_exists_and_is_linear():
     assert re.search(r'^down_revision = "0005"', m6, re.M)
     assert re.search(r'^revision = "0007"', m7, re.M)
     assert re.search(r'^down_revision = "0006"', m7, re.M)
+    assert re.search(r'^revision = "0008"', m8, re.M)
+    assert re.search(r'^down_revision = "0007"', m8, re.M)
     r = _alembic("heads")
     assert r.returncode == 0, r.stderr
-    assert "0007" in r.stdout
+    assert "0008" in r.stdout
 
 
 def test_migration_0003_contains_rls_for_new_tenant_tables():
@@ -111,6 +115,27 @@ def test_migration_0005_revises_hlc_to_hot_loop_check():
         assert f'sa.Column({col}' in text, col
     assert "outcome IN ('pass','fail','partial','not_run')" in text
     assert "def downgrade" in text and "drop_column" in text
+
+
+def test_migration_0008_contains_rls_for_new_tenant_tables():
+    text = MIGRATION_0008.read_text()
+    for table in ["subscriptions", "deployment_configs", "edge_connectors",
+                  "edge_connector_commands"]:
+        assert f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY" in text, table
+    for policy in ["subscriptions_tenant_policy", "deployment_configs_tenant_policy",
+                   "edge_connectors_tenant_policy", "edge_connector_commands_tenant_policy"]:
+        assert policy in text, policy
+    assert "current_setting('app.current_organisation_id', true) <> ''" in text
+    assert "FORCE ROW LEVEL SECURITY is deliberately NOT enabled" in text
+    # subscription_plans is the documented RLS exception: global catalogue.
+    assert "subscription_plans" in text and "ENABLE ROW LEVEL SECURITY" in text
+    assert "subscription_plans_tenant_policy" not in text
+    # Phase 4 boolean-default bug (sa.text("0")) must not recur.
+    assert 'sa.text("0")' not in text and "sa.text('0')" not in text
+    assert 'sa.text("1")' not in text and "sa.text('1')" not in text
+    # Seed catalogue matches the in-code limits.
+    for key in ("trial", "starter", "professional", "enterprise"):
+        assert f'"key": "{key}"' in text, key
 
 
 def test_migration_0007_contains_rls_for_new_tenant_tables():
@@ -194,7 +219,9 @@ def test_migrations_apply_cleanly_on_sqlite(tmp_path):
             "modbus_mappings", "reports",
             "siemens_items", "desigo_items", "graphics", "alarms",
             "trends", "trend_series", "qa_qc_issues", "qa_qc_comments",
-            "handover_packages", "handover_documents"} <= tables
+            "handover_packages", "handover_documents",
+            "subscription_plans", "subscriptions", "deployment_configs",
+            "edge_connectors", "edge_connector_commands"} <= tables
 
 
 def test_set_tenant_context_is_noop_on_sqlite():

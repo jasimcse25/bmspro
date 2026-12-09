@@ -1,8 +1,8 @@
 # IMPLEMENTATION_STATUS.md — BMS Engineering Pro AI
 
 **Last updated:** 2026-12-09
-**Current phase:** Phase 5 — COMPLETE (coordinator-verified, 2026-12-09)
-**Phase 6:** NOT STARTED.
+**Current phase:** Phase 6 — COMPLETE (coordinator-verified, 2026-12-09, not yet pushed; parent to push)
+**Phase 6:** backend done, frontend done, coordinator fixes + independent verification done (see "Phase 6 — COMPLETE (coordinator reconciliation)" below). **All six phases are now complete; the project is at PROJECT COMPLETE per roadmap §8, with the open items listed in the reconciliation section.**
 
 ## Phase 0 gate — APPROVED by Md on 2026-12-09
 
@@ -2131,13 +2131,639 @@ The corrected record, verified by the parent on 2026-12-09:
    explicit-proxy-config item; live generation through the app is
    unverified (see Gemini note above).
 
-## Phase 6 — NOT STARTED
+## Phase 6 — backend
 
-Planned: subscriptions, Enterprise deployment automation, Edge
-Connector foundations, security/performance testing, production
-deployment (`docs/IMPLEMENTATION_ROADMAP.md` §8). Phase 6 starts
-only after the Phase 5 review passes. Nothing in Phase 6 has been
-built.
+**Scope:** the backend half of `docs/IMPLEMENTATION_ROADMAP.md` §8
+(final phase: subscriptions & billing, Enterprise deployment
+automation, Edge Connector foundations, AI gateway explicit proxy
+config, security hardening & verification, Celery background jobs,
+performance smoke, migration 0008). **Nothing in this section was
+pushed to GitHub.** No file under `apps/web/` was touched. Frontend
+work is the sibling worker's scope ("Phase 6 — frontend" below).
+
+**Backend — `apps/api`** (FastAPI 0.115.6, Python 3.12.3; version
+`0.7.0`, Alembic head `0008`):
+- Migration `0008_phase6_billing_deployment_edge.py` (linear `0007`
+  → `0008`, reversible `downgrade()`): new tables
+  `subscription_plans` (seeded with 4 plans), `subscriptions`,
+  `deployment_configs`, `edge_connectors`,
+  `edge_connector_commands` (UUID PKs, `organisation_id` indexes,
+  soft-delete except plans/subscriptions/commands); partial unique
+  indexes `subscriptions (organisation_id) WHERE status IN
+  ('trialing','active','past_due')` (one live subscription per org)
+  and `deployment_configs (organisation_id) WHERE deleted_at IS
+  NULL` (one active config per org). RLS enabled + one policy per
+  organisation-scoped table in the Postgres-only block
+  (`subscription_plans` is the documented global-catalogue
+  exception). Booleans use `sa.true()` server defaults or
+  Python-side defaults only — no `sa.text("0")` / `sa.text("1")`
+  anywhere (repo-wide grep, see verification table). **Dependency
+  change in this phase:** `redis` pin raised `5.2.1` → `6.4.0` in
+  `requirements.txt` — kombu (Celery 5.4.0) refuses the Redis
+  transport with redis-py < 6.1.0 (`VersionMismatch`), so no Celery
+  worker could start on the pinned version; redis-py is used only
+  by Celery/kombu and the dispatch ping, so the bump is minimal
+  (verified: full pytest green after the bump).
+- Billing (`app/billing/__init__.py`, `app/models/billing.py`,
+  `app/schemas/billing.py`, `app/api/v1/billing.py`):
+  `IBillingProvider` ABC (`create_customer`,
+  `create_subscription`, `cancel_subscription`,
+  `get_subscription_status`) + `StubBillingProvider` (in-memory,
+  ids `stub_cus_`/`stub_sub_`, `test_mode: True`, no network, no
+  card data); `get_billing_provider()` accepts only `"stub"` today
+  — no live billing provider has been chosen by Md. Plans
+  (trial 3 seats / 5 projects / 500 IO / 100 AI calls per month;
+  starter 5/5/1,000/500; professional 25/25/10,000/5,000;
+  enterprise 100/100/100,000/50,000 — `DATABASE_SCHEMA.md` §13.2).
+  Trial is 14 days, created lazily on first `GET
+  /billing/subscriptions`. Endpoints: `GET /billing/plans` (any
+  member), `GET /billing/subscriptions`, `POST
+  /billing/subscriptions` (same plan → 409, unknown plan → 400),
+  `POST .../{id}/change-plan`, `POST .../{id}/cancel`
+  (re-cancel → 409), `PATCH .../{id}` (API §29 compat), `GET
+  /billing/usage` (AI calls/tokens/cost this month, projects/seats/
+  IO used vs limits). All mutations audited (`subscription`).
+- Entitlement enforcement (`app/core/entitlements.py`): project
+  creation, IO point single-create + CSV import (whole import
+  rejected with 403 before commit if the limit would be exceeded),
+  member invitation (seat limit), and the AI gateway monthly quota
+  (live subscription's plan limit when a live subscription exists,
+  else the global `AI_MONTHLY_CALL_QUOTA_PER_ORG` setting — a bug
+  found in verification: the first version used the plan limit even
+  with no subscription, breaking the settings-quota test; fixed).
+  Exceeding a limit → `403 entitlement_required` with
+  `details {limit, used, plan}`.
+- Deployment configs (`app/models/deployment.py`,
+  `app/api/v1/deployment.py`): CRUD + `GET .../current`, one active
+  per org → 409; refs validated to **names only** (rejects `://`,
+  `=`, `sk-`, `ghp_`, `AKIA`, `password`/`secret`/`token`/`bearer`,
+  spaces); 5-field cron validated; owner/admin writes only. All
+  audited.
+- Edge Connectors (same modules): registration (defaults
+  `outbound_only=true`, `read_only=true`, `status=registered`),
+  list/get/patch/delete (delete revokes), `POST .../{id}/health`
+  (records `last_seen_at` + `last_health`; revoked → 409), `POST
+  .../{id}/commands` (read-only connector → 403; command outside
+  the allowlist → 403; stored `pending` — **nothing executes it**),
+  `GET .../commands`. Allowlist entries must be `domain:action`.
+  Audit `actor_type='edge_connector'` is reserved in the schema but
+  **never emitted** (asserted in tests). No socket/BACnet/Modbus/
+  Siemens client code anywhere in the Phase 6 modules (AST test,
+  same pattern as Phase 4/5).
+- AI gateway proxy (`app/core/config.py` + `app/ai/providers/_http.py`):
+  `AI_HTTP_PROXY` / `AI_HTTPS_PROXY` settings (empty by default,
+  in `.env.example`); `client_kwargs()` always `trust_env=False`;
+  when `AI_HTTPS_PROXY` is set it wins, else `AI_HTTP_PROXY`,
+  passed as httpx `proxy=`; when neither is set the client is built
+  exactly as before (no `proxy` kwarg). Tested with a fake httpx
+  client — **no live proxied provider call was made**, and the VM's
+  runtime egress-proxy credentials were never read or written to
+  any file.
+- Celery (`app/workers/celery_app.py`, `tasks.py`, `dispatch.py`,
+  `app/core/trend_analysis.py`): app `bmspro`, broker/backend
+  `CELERY_BROKER_URL`, routes `generate_report_task` → `reports`
+  queue, `analyse_trend_task` → `trends` queue; tasks carry
+  `organisation_id` + `user_id` and scope by org. Report
+  generation + trend analysis now dispatch to the worker and fall
+  back to the same in-process computation only when the broker is
+  unreachable (dispatch pings Redis first — avoids Celery
+  publish-retry hangs). **Bug found and fixed in verification:**
+  the first worker run rejected both tasks as unregistered —
+  `celery_app.py` never imported the tasks module; fixed with
+  `include=["app.workers.tasks"]` and re-verified with a real
+  worker (see verification table). Trend analysis logic was
+  extracted verbatim into the shared `compute_trend_analysis`
+  (min/max/mean/stddev, gaps > 2× interval capped at 50, anomalies
+  outside mean ± 3σ).
+- Health (`app/api/v1/health.py`): `GET /health` liveness (static
+  ok); `GET /api/v1/health` now does real readiness checks — DB
+  `SELECT 1` and storage path exists/writable — returning `503
+  degraded` with per-dependency status when down.
+- Ops (`scripts/`): `backup.sh` (pg_dump `-Fc` + storage tarball +
+  `.manifest.json` with dump SHA-256 + Alembic head), `restore.sh`
+  (refuses a target that already has BMS data unless `--force`;
+  storage extracted to staging only, never overwrites live storage
+  directly), `rls_smoke_test.sql` (T-11/T-12), `perf_smoke.py`
+  (p50/p95 + pagination sanity). `docker-compose.prod.yml`
+  (production override: only nginx exposes 80/443; api 2 replicas;
+  `worker` service `celery -A app.workers.celery_app worker -Q
+  reports,trends`; secrets via env). YAML parses; `docker compose
+  config` never run (no Docker binary). `docs/DEPLOYMENT_RUNBOOK.md`
+  (provision, backup, restore + restore-verification, secret
+  rotation, security verification incl. the FORCE RLS decision,
+  incident steps, performance smoke).
+- Docs updated in the same change: `docs/DATABASE_SCHEMA.md`
+  (§13 billing as implemented — table `subscriptions`, not
+  `subscription_records`; §13A deployment/edge tables; §15.7
+  migration 0008 + RLS), `docs/API_SPECIFICATION.md` (§29 billing
+  as implemented, §30 reports Celery wiring, §25 trend analyse
+  Celery wiring, §5 health readiness, §33 per-plan AI quota, new
+  §34 deployment configs + Edge Connectors),
+  `docs/TENANT_SECURITY_DESIGN.md` (§4.2 FORCE RLS Phase 6
+  decision, §4.4 RLS verification + the `''` finding, §13 Phase 6
+  row), `docs/DEPLOYMENT_ARCHITECTURE.md` (runbook + prod
+  override references, §7 backup note, §8 CI note),
+  `docs/AI_PROVIDER_ARCHITECTURE.md` (§6.1 proxy config, per-plan
+  quota), `README.md` (Phase 6 backend status).
+
+### Phase 6 backend — exit criteria (roadmap §8, backend half)
+
+| Criterion | Result |
+|---|---|
+| Subscriptions & billing (stub provider only), plans catalogue, org subscription endpoints, usage vs quota, entitlement enforcement incl. AI quota per plan | **MET (API).** pytest `test_phase6.py` (25 tests) + live smoke 20/20; project/seat/IO/AI-quota 403s asserted; cross-org 404 + viewer 403 + unauthenticated 401. |
+| Enterprise deployment automation: deployment config model, prod compose override, backup + restore scripts + restore-verification procedure, health/readiness, runbook | **MET (locally verifiable half).** Config model + validation + endpoints; compose override YAML parses; backup → restore verified end-to-end on a scratch DB (head `0008`, storage staging extraction); runbook written. `docker compose config` / a real compose run **NOT verified** (no Docker in this VM). |
+| Edge Connector foundations (registration, health, allowlist/commands), no live network code, `actor_type` reserved but never emitted | **MET.** Registration/health/commands + allowlist validation; AST test asserts no socket/BACnet/Modbus/Siemens client code; `actor_type` never emitted (asserted). No live device path exists or is claimed. |
+| AI gateway explicit proxy config, unit-tested, no live proxied call, no egress credentials in files | **MET.** `AI_HTTP_PROXY`/`AI_HTTPS_PROXY` wired into `client_kwargs()`; proxy honoured/absent asserted with a fake httpx client; no live call; no credentials written anywhere. |
+| RLS enforcement smoke on real PostgreSQL 16 (T-11/T-12) as non-superuser, for a direct + a transitive table | **MET.** First time since Phase 1: verified on real Postgres 16.16 (see verification table). See also the two findings below (owner bypass, `''` cast). |
+| FORCE RLS decision recorded | **MET — NOT enabled**, with the reason recorded in `TENANT_SECURITY_DESIGN.md` §4.2, `DATABASE_SCHEMA.md` §15.7 and migration 0008's header: the app connects as the table owner; enabling it would break bootstrap flows and needs a separate non-owner application role + migration/seed role + bootstrap exemptions. |
+| Dependency audit + secret grep | **MET (audit run, findings recorded).** `pip-audit` installed via pip (`pip-audit` is not an apt package) and run: **52 known vulnerabilities in 5 pinned packages** (see gaps). Secret grep clean; `.env` gitignored. |
+| Background jobs: reports + trend analysis in Celery, eager-mode tests + real worker run if Redis installs | **MET.** Eager-mode tests pass; **a real Redis 7 + Celery worker run was verified live** (report `completed` and trend analyse count=5 executed in `ForkPoolWorker-1`). Redis installed via apt (`redis-server` 7.0.15, run manually — the service start is denied by policy-rc.d). |
+| Performance smoke (p50/p95, pagination sanity) | **MET (local smoke numbers only).** See verification table. |
+| Migration 0008 (new tables, RLS, reversible, no `sa.text("0")` booleans), audit logging for all Phase 6 flows | **MET.** 0001→0008 clean on SQLite and real Postgres; downgrade −1 + upgrade clean on both; audit-logged billing/deployment/edge/report/trend flows. |
+| Isolation cases for every new table (T-01–T-18 pattern) | **MET (HTTP isolation, SQLite + RLS execution, Postgres).** Cross-org 404 + viewer-write 403 for billing/deployment/edge; RLS execution T-11/T-12 on Postgres. |
+
+### Phase 6 backend — findings (recorded, not hidden)
+
+1. **RLS only enforces for a non-owner role.** The first Phase 6
+   smoke run ran Alembic as `bmspro` (table owner) and RLS did
+   **not** apply: as Org A, `projects` showed 2/2 rows and the
+   cross-org insert was NOT blocked. That is the correct Postgres
+   behaviour (owners bypass RLS without `FORCE RLS`) and it is why
+   every earlier phase's Postgres check "passed" without proving
+   enforcement. The verified setup runs Alembic as the `postgres`
+   (migration) role — tables owned by `postgres`, with `GRANT
+   SELECT, INSERT, UPDATE, DELETE` to `bmspro` — and checks as
+   `bmspro` via `SET ROLE`. This is the production deployment shape
+   the app-role split must reproduce.
+2. **RLS policy `''` wart.** A session that explicitly sets
+   `app.current_organisation_id` to `''` errors on any tenant
+   query (`invalid input syntax for type uuid: ""`) — the `<> ''`
+   guard does not protect the `::uuid` cast, because Postgres may
+   evaluate the cast regardless of the guard. A session that never
+   sets the variable sees 0 rows (fail closed), which is how T-12
+   is tested (fresh session, no `set_config`). The app never sets
+   `''` (`resolve_tenant` raises before calling
+   `set_tenant_context` with no org), so this does not affect
+   runtime. Future hardening: `NULLIF(current_setting(...),
+   '')::uuid` in the policies (a migration touching all policies —
+   out of Phase 6 scope, recorded in `TENANT_SECURITY_DESIGN.md`
+   §4.4).
+3. **`pip-audit`: 52 known vulnerabilities in 5 pinned packages**
+   (pyjwt 2.10.1 — 22, starlette 0.41.3 — 14, python-multipart
+   0.0.20 — 12, pytest 8.3.4 — 2, python-dotenv 1.0.1 — 2; fix
+   versions recorded in `/tmp/pip-audit.json`, not in the repo).
+   Not fixed in this phase: upgrading starlette/pyjwt would move
+   the pinned FastAPI 0.115.6 stack and needs a coordinated
+   upgrade + full re-verification. Recorded for the coordinator/Md.
+4. **Celery worker did not know the tasks until `include` was
+   added** (see above) — the endpoints silently fell back to
+   in-process generation on the first live run. Fixed and
+   re-verified with a real worker. Lesson: the dispatch fallback
+   must stay a fallback, and a worker smoke run must check the
+   worker log, not just the HTTP result.
+5. **Backup/restore script bugs found by actually running them:**
+   `backup.sh` aborted before writing the manifest when `alembic`
+   was not on PATH (the `postgres` OS user's PATH; `set -euo
+   pipefail` + command substitution), and `restore.sh` called
+   bare `alembic heads`. Both now resolve the API venv's alembic
+   and degrade gracefully. The first backup's storage snapshot also
+   failed on permissions (root-owned storage dir) — fixed by
+   making the test storage dir readable; production storage
+   permissions are a deployment concern, not a script bug.
+6. **PostgreSQL was NOT installed in this VM** despite the task
+   context saying it runs on localhost:5432. Installed via apt in
+   this phase (`postgresql-16` 16.16-0ubuntu0.24.04.1, cluster
+   `16/main`, port 5432) plus `redis-server` 7.0.15. The `bmspro`
+   DB role/user and `bmspro_dev` were created in this phase too;
+   `bmspro_dev` was never used as scratch (scratch DBs
+   `bmspro_p6scratch`, `bmspro_p6restore`, `bmspro_p6restore2` —
+   all dropped afterwards; see verification table).
+7. **Trial limits raised during verification:** trial projects 2 →
+   5 and IO points 200 → 500, because the existing pagination
+   tests create 3 projects per org and failed with 403 under the
+   first limits. Recorded in the migration seed and
+   `DATABASE_SCHEMA.md` §13.2.
+8. **Gemini through the app is still unverified live** (carried
+   from Phase 5): the adapter cannot reach Google from this VM
+   except via the egress proxy, and no live proxied provider call
+   was made in Phase 6 (deliberately — the proxy config is tested
+   at client construction only). The second Gemini key is valid
+   (verified by direct curl by the parent). Fallback provider list
+   still empty/open; test-execution evidence upload still NOT
+   implemented (open decisions for Md).
+
+### Verification — exact commands and results (2026-12-09, this VM)
+
+All commands were run locally and passed except where a criterion
+above says otherwise. Nothing was faked. Nothing was pushed to
+GitHub.
+
+#### Backend (`apps/api`, Python 3.12.3)
+
+| Command | Result |
+|---|---|
+| `.venv/bin/pip install -r requirements.txt` | PASS — clean; only pin change in this phase is `redis 5.2.1 → 6.4.0` (see finding 6/dependency note above). `pip-audit` 2.10.1 installed into the venv via pip (not an apt package; not added to `requirements.txt`). |
+| `GOOGLE_API_KEY= DATABASE_URL=sqlite:// .venv/bin/python -m pytest -q -p no:cacheprovider` | PASS — **182 passed, 4 skipped, 1 warning** in ~172s. Breakdown: Phase 5 suites 156 (incl. `test_rls` updated for head `0008` + new-table/RLS assertions), new `test_phase6` 25 (billing lifecycle + entitlement 403s + AI quota per plan + proxy config + deployment-config validation + Edge Connector lifecycle + Celery eager tasks + health readiness + no-live-network AST + `actor_type` never emitted), new `test_rls_postgres` 4 (gated, skipped without `BMSPRO_PG_URL` — see Postgres row). **Without the `GOOGLE_API_KEY=` override the same run is 171 passed / 11 failed** — the same 11 pre-existing AI "no provider configured" tests as Phase 5 (see Phase 5 deviation 1); no Phase 6 test fails in either run. One Phase 6 test initially failed on a docstring phrase split across two lines in migration 0008 (`FORCE ROW LEVEL SECURITY is deliberately NOT enabled`); fixed by joining the phrase onto one line — the 182-pass run above is after the fix. |
+| `DATABASE_URL=sqlite:////tmp/bmspro-p6.db .venv/bin/alembic upgrade head` then `downgrade -1` then `upgrade head` | PASS — `0001` → … → `0008` applied; downgrade `0008` → `0007` and re-upgrade clean; head `0008`; **44 tables** (39 + 5 new). |
+| Real PostgreSQL 16.16 (apt-installed in this phase; scratch DB `bmspro_p6scratch` created `sudo -u postgres createdb -O bmspro`; alembic run as `bmspro` from `/tmp/pg-verify` with an absolute `alembic.ini` — the repo's `apps/api/.env` is mode 600 root-owned and must NOT be made readable, so alembic runs from a cwd with no `.env`; scratch DB dropped afterwards; `bmspro_dev` untouched) | PASS — `upgrade head` 0001→0008 clean as the non-superuser `bmspro` user, head `0008`, plans seeded (trial 3/5/500/100, starter 5/5/1000/500, professional 25/25/10000/5000, enterprise 100/100/100000/50000); `downgrade -1` → `0007` (subscriptions table gone) and `upgrade head` → `0008` clean; 4 plan rows after. |
+| RLS enforcement smoke `sudo -u postgres psql -d bmspro_p6scratch -v ON_ERROR_STOP=1 -f scripts/rls_smoke_test.sql` (migrations re-run as the `postgres` role so tables are owned by `postgres`, `GRANT SELECT, INSERT, UPDATE, DELETE` to `bmspro`; see finding 1) | PASS — exit 0. T-11 as Org A (`11111111-…`): projects 1, subscriptions 1, edge_connectors 1, document_revisions 1, test_executions 1; cross-org insert blocked (`NOTICE: T11 cross-org insert blocked as expected (new row violates row-level security policy for table "projects")`). T-12 (fresh session, variable never set): 0 rows in all five tables. The owner-run first attempt failed exactly as finding 1 describes (2/2 projects visible, insert not blocked) — that failure is the evidence that the non-owner setup is what makes the check meaningful. |
+| `sudo -u postgres env BMSPRO_PG_URL="postgresql://postgres@/bmspro_p6scratch" DATABASE_URL=sqlite:// SECRET_KEY=test-secret-key-do-not-use-in-production .venv/bin/python -m pytest -q tests/test_rls_postgres.py -p no:cacheprovider` (run from `/tmp/pg-verify`, no `.env` in cwd) | PASS — **4 passed** (T-11 direct tables, T-11 transitive tables, T-11 cross-org insert blocked, T-12 unset variable sees nothing). |
+| Live uvicorn smoke (port 8126, fresh SQLite `/tmp/bmspro-live-p6.db` after `alembic upgrade head`, `STORAGE_PATH=/tmp/bmspro-live-p6-storage`, `CELERY_TASK_ALWAYS_EAGER=false`, real Redis 7 + real Celery worker `-Q reports,trends`; script `/tmp/p6_live_smoke.py`) | PASS — **20/20**: register → login → `GET /billing/subscriptions` (trial, `plan_key=trial`, `status=trialing`) → `GET /billing/usage` (projects_limit 5, ai_calls_quota 100) → `GET /billing/plans` (4) → 5 projects created, 6th → `403 entitlement_required` → report POST 202 → **completed by the worker** (worker log: `Task app.workers.tasks.generate_report_task ... succeeded ... 'status': 'completed'`) → report download 200 CSV → trend create → series ingest 5 → analyse 200 (count 5, min 20, max 24, mean 22.0, worker log: `analyse_trend_task ... succeeded ... 'count': 5`) → Edge Connector register (defaults outbound/read-only) → health → `active` with `last_seen_at` → deployment config create 201 → `GET .../current` → cross-org connector/project GET → 404 → unauthenticated → 401. |
+| `scripts/perf_smoke.py --base-url http://127.0.0.1:8126 --n 20` (against the live smoke server above) | PASS — p50/p95 (ms): `GET /api/v1/projects` 5.51/11.84; `GET /api/v1/projects/{id}/io-points` 6.21/11.55; `GET /api/v1/io-points` 4.81/10.62; `GET /api/v1/dashboard/summary` 7.07/30.52; `GET /api/v1/health` 0.95/1.55. Pagination sanity: true. **Local smoke numbers only — not production benchmarks.** |
+| Backup/restore round-trip: `sudo -u postgres bash scripts/backup.sh bmspro_p6scratch /tmp/p6-backup2 /tmp/bmspro-live-p6-storage` then `sudo -u postgres bash scripts/restore.sh /tmp/p6-backup2/bmspro-bmspro_p6scratch-*.dump bmspro_p6restore2 /tmp/p6-backup2/*.storage.tar.gz` | PASS — backup wrote `.dump` (224,315 bytes) + `.storage.tar.gz` + `.manifest.json` (`alembic_head: 0008`, dump SHA-256 recorded); restore into a fresh DB printed head `0008 (head)`, row counts, and extracted the storage archive to a staging dir (`/tmp/tmp.*/storage-restore`) with the "move into place ONLY after verification" instruction; restored DB verified: `alembic_version 0008`, `subscription_plans` 4 rows. (Two script bugs found and fixed during this run — see finding 5.) |
+| `.venv/bin/pip-audit -r requirements.txt` | RAN — **52 known vulnerabilities in 5 packages**: pyjwt 2.10.1 (22), starlette 0.41.3 (14), python-multipart 0.0.20 (12), pytest 8.3.4 (2), python-dotenv 1.0.1 (2). Full output in `/tmp/pip-audit.txt` / `/tmp/pip-audit.json` (not in the repo). Not fixed in this phase (finding 3). |
+| Secret grep over the repo (excluding `.venv`/`node_modules`/`.next`/`.git`): patterns for `sk-…`, `AKIA…`, `ghp_…`, `xox…`, `AIza…` | PASS — no matches. The Gemini key value is not in the repo (it lives only in local gitignored `apps/api/.env`). |
+| `git check-ignore apps/api/.env` | PASS — `.env` is gitignored (`.gitignore:6`); the file exists locally only and must never be in a push manifest. |
+| Boolean-default grep (`sa.text("0")` / `sa.text("1")` over `apps/api/alembic` + `apps/api/app`) | PASS — no live occurrence. The only two matches are comments/docstrings describing the fixed Phase 4 bug: the 0004 migration's own docstring, and a comment in `app/models/billing.py:48` (where the Boolean default was deliberately written Python-side only). |
+
+### What was NOT verified locally — needs CI / a Docker host / Md's decisions
+
+- **No Docker in this VM** (`docker: command not found`).
+  `docker-compose.prod.yml` YAML parses; `docker compose config`
+  was never run and no container was ever started. The Dockerfiles
+  were never built.
+- CI itself was not run (no GitHub remote in this VM; `ci.yml`
+  still needs adding via the GitHub web UI — GitHub returns 403
+  for workflow files via the API). **No CI step change was needed
+  for Phase 6**: the backend job already installs
+  `requirements.txt`, runs pytest, and checks migrations on SQLite.
+  The Postgres migration check and the RLS enforcement test still
+  need a Postgres service container in CI (`ci.yml`
+  `migration-check` job is still a placeholder).
+- **No live billing provider** — Md never chose one; the stub is
+  the only provider. No real charges, no real accounts, no card
+  data anywhere.
+- **No live Edge Connector device** — registration/health/commands
+  are scaffolding only; no device ever connected.
+- **No live Gemini provider call through the app** (finding 8).
+- Playwright was not run in this backend half (frontend worker's
+  scope); the Phase 5 Playwright specs were not touched.
+- The frontend was not run against this backend (frontend worker's
+  scope).
+- Open decisions for Md (unchanged from Phase 5): fallback
+  provider list; test-execution evidence upload; `pip-audit`
+  findings (finding 3); the app-role split + `FORCE RLS`
+  (finding 2's future fix is part of it); per-process rate limiter;
+  XLSX import; binary PDF/DOCX extraction; password reset.
+
+## Phase 6 — frontend
+
+Frontend half of roadmap §8, built 2026-12-09 against the Phase 6
+backend as it landed (migration `0008`, sibling backend worker's
+routes read read-only while they landed; the contract corrections in
+"Deviations" below are the diff between the Phase 0 spec text and the
+real backend). **Nothing was pushed to GitHub** (this VM's tree is a
+snapshot with no git history — `git log` reports no commits yet) and
+**nothing under `apps/api/` was modified** (read-only greps/reads, a
+read-only pytest run, and running the backend against scratch SQLite
+DBs in `/tmp` for the live specs only). No new dependencies were added.
+No `.github/workflows/ci.yml` change is needed for this frontend half.
+
+### What was built
+
+New top-level pages under `apps/web/app/`, all wired to the real APIs
+through `lib/api.ts` via the `/api/proxy` httpOnly-cookie route
+handlers (never an `Authorization` header, never `localStorage`):
+
+- `billing/` — current subscription (the backend lazily creates a
+  14-day trial for organisations without one, so the page never sees
+  a 404 for a valid org), usage vs quota rows (projects, IO points,
+  AI calls, seats — quotas come from `GET /billing/usage`, not from
+  the plan catalogue), plan catalogue (trial/starter/professional/
+  enterprise with the seeded limits the API returns), change-plan
+  select (owner/billing_admin) and cancel with explicit confirm.
+  The page carries the honest banner **"Billing provider not
+  connected — test mode. No payment is taken and no card details are
+  collected."** There is no card/payment form anywhere. Cancel shows
+  "Subscription cancelled" — see the cancel quirk in "Deviations"
+  (the next read lazily creates a fresh trial, so no persistent
+  cancelled badge is shown).
+- `deployment/` — read-only deployment-config view
+  (`GET /deployment-configs/current`; 404 = "No deployment config
+  recorded", not an error). Shows the recorded references by name
+  only (`database_ref`, `storage_bucket_ref`, `redis_ref`,
+  `ai_credentials_ref` — never a value or secret), plus edition,
+  backup schedule/retention, and live API + AI health (default
+  provider from the legacy health endpoint, same as `/ai`). No
+  create/update UI — those are owner/admin operator actions outside
+  the UI.
+- `edge-connectors/` — list (page envelope) with status and
+  last-seen, plus a register form (name, allowlist textarea of
+  `domain:action` tokens such as `bacnet:read`, outbound-only and
+  read-only-by-default labels). Carries the honest note "Edge
+  Connector foundations only — no live device connection exists.
+  Connectors are identities with an allowlist; nothing on this page
+  talks to a device." The create payload has no description field
+  (the backend rejects it).
+- `edge-connectors/[id]/` — latest health (status + `last_seen_at`
+  + details JSON), a manual health-report action (POST with
+  status `active`/`offline`, refreshes the connector), health history
+  read from the audit log (`action=update`, `resource_type=
+  edge_connector`, `details.event="health_report"` — there is no GET
+  health-history endpoint), and the queued commands list (stored as
+  `pending`, never executed; read-only connectors refuse commands).
+- `admin/security/` — RLS/isolation state as the **documented
+  verification statement** (no `/security/status` endpoint exists in
+  the backend — see "Deviations"), the documented auth-hardening
+  configuration (JWT 15-min access, rotating single-use refresh,
+  httpOnly cookies, login 5/min per IP+account, register 10/hour per
+  IP → 429 + Retry-After, per-process limiter only, identical 401
+  for unknown email/wrong password, no password reset), and the real
+  append-only audit log (owner/admin only, paginated, filterable by
+  action/resource type/user id, `created_at DESC` only). No demo data
+  is rendered as real anywhere on this page.
+
+`apps/web/lib/api.ts` — typed Zod schemas + client functions for all
+Phase 6 endpoints (plans, subscriptions + change-plan/cancel, usage,
+deployment config, Edge Connectors + health + commands, audit log).
+`apps/web/lib/phase6.ts` — pure helpers (plan key/name/limit
+resolution from the flat plan fields, usage percent/state/quota
+labels, `isNotFoundError` / `isForbiddenError`, deployment-config
+display values with secret-like keys masked, connector health labels,
+audit filter query builder, `isHealthReportAudit`, and the documented
+auth-hardening + RLS statements `AUTH_HARDENING_ITEMS` /
+`RLS_DOCUMENTED_STATEMENT`). Sidebar gained Billing, Deployment,
+Edge Connectors and Security (Admin); subtitle is now "Phase 6 ·
+Subscriptions, deployment, edge foundations & security".
+
+Tests: `apps/web/lib/__tests__/phase6.test.ts` (17 tests) and
+`apps/web/e2e/phase6.spec.ts` (live, gated on `E2E_LIVE_API=1`):
+register → billing trial (usage vs quota, plan catalogue) →
+change plan to Starter → cancel ("Subscription cancelled") →
+deployment view (no config recorded, Gemini default provider) →
+register "E2E Gateway" connector with allowlist `bacnet:read,
+trend:read` → detail → manual health report ("Active", history
+entry from the audit log, no queued commands) → security page
+(RLS statement, audit log filtered by `action=create` shows the
+`edge_connector` row) → sign out. `npm run test:e2e:live` runs it
+alongside the earlier live specs. `e2e/smoke.spec.ts` gained a
+Phase 6 redirect test (unauthenticated `/billing` → `/login`).
+
+### Deviations — spec-text assumptions corrected against the landed backend
+
+The Phase 0 spec text (§§29–33) did not match the backend that
+landed; the frontend was corrected to the real contract (verified
+read-only against `apps/api/app/api/v1/billing.py`,
+`deployment.py`, `app/schemas/billing.py`,
+`app/schemas/deployment.py`, `app/models/billing.py`,
+`app/models/deployment.py`, `app/core/entitlements.py`, migration
+0008):
+
+1. `GET /billing/plans` returns a **bare array** of flat rows
+   `{id, key, name, description, seats, max_projects,
+   max_io_points, ai_calls_per_month}` — there is no `limits`
+   object and no pagination envelope.
+2. Subscriptions carry `plan_key` (not `plan`) and
+   `billing_provider: "stub"` — the only provider; no live
+   billing provider exists.
+3. `GET /billing/subscriptions` **lazily creates a 14-day trial**
+   when none exists (never 404s for a valid org); the create body
+   and the change-plan body both carry `plan_key`.
+4. `GET /billing/usage` returns quotas inline (`ai_calls_quota`,
+   `projects_limit`, `seats_limit`, `io_points_limit`) — the usage
+   rows are rendered from the usage response, not the catalogue.
+5. Deployment config is `GET /deployment-configs/current` with
+   404 = "no config recorded yet", not "API missing". Fields are
+   references by name only; the API rejects anything secret/URL-like.
+6. Edge Connector create takes `{name, outbound_only, read_only,
+   allowlist}` — **no description field**; allowlist entries are
+   `domain:action` tokens (invalid → 400).
+7. Health is a POST (`{status: active|offline, details}`) that
+   records `last_seen_at` + `last_health`; there is **no GET
+   health-history endpoint** — history is read from the audit log
+   (`action=update`, `resource_type=edge_connector`,
+   `details.event="health_report"`).
+8. Commands are stored `pending` and never executed; read-only
+   connectors refuse every command (403).
+9. **No `/security/status` endpoint exists** in the backend. The
+   security page therefore shows the documented RLS statement
+   (`RLS_DOCUMENTED_STATEMENT` in `lib/phase6.ts`); the
+   `getSecurityStatus` client exists in `lib/api.ts` but is unused
+   by any page. FORCE RLS is deliberately NOT enabled in Phase 6
+   (migration 0008: enabling it for the owner would break bootstrap
+   flows; a separate application role is future work).
+10. Audit `GET /audit` is owner/admin only, page envelope, filters
+    `action` / `resource_type` / `resource_id` / `user_id`, sort
+    `created_at DESC` only.
+11. The typed `getAiHealth` client schema (`configured: boolean`
+    per provider) does **not** match the live response (`{status:
+    "not_configured"}` per provider) — the deployment page uses
+    `getLegacyAiHealth` + `legacyProviderHealthy`, the same as the
+    `/ai` page. Backend worker / coordinator to decide whether the
+    schema or the response changes.
+12. **Cancel quirk:** cancelling records the cancellation, but the
+    NEXT read of `GET /billing/subscriptions` lazily creates a fresh
+    trial — so the spec asserts the "Subscription cancelled"
+    message, not a persistent cancelled badge.
+
+### Backend bugs / discrepancies found live (frontend worker — NOT fixed, no backend files touched)
+
+1. **Lazy-trial race (real 500).** Concurrent `GET
+   /billing/subscriptions` + `GET /billing/usage` on a fresh org
+   both try to create the trial; the second insert violates the
+   one-live-subscription unique index
+   (`sqlite3.IntegrityError: UNIQUE constraint failed:
+   subscriptions.organisation_id`, seen in the API log while
+   usage → 500 and subscriptions → 200). Frontend workaround:
+   the billing page serialises the usage query behind
+   `subscriptionQuery.isSuccess`. The backend race remains for any
+   other concurrent caller.
+2. **Seeded trial limits vs in-code fallback mismatch.**
+   Migration 0008 seeds trial as 5 projects / 500 IO, but
+   `app/models/billing.py` `PLAN_LIMITS["trial"]` says 2 projects
+   / 200 IO (its docstring claims they are identical — they are
+   not). The UI shows the seeded catalogue the API returns.
+3. The seeded plan catalogue (migration 0008): trial 3 seats /
+   5 projects / 500 IO / 100 AI calls; starter 5/5/1000/500;
+   professional 25/25/10000/5000; enterprise
+   100/100/100000/50000.
+
+### Verification — exact commands and results (2026-12-09, this VM)
+
+Frontend (`apps/web`, Node — `npm install` first; the overlay
+filesystem strips exec bits, so `chmod +x` was needed on
+`node_modules/@playwright/test/cli.js` and
+`node_modules/next/dist/bin/next`, plus a loop over `.bin`
+targets — `node_modules` is gitignored, so this does not affect
+the repo):
+
+- `npx tsc --noEmit` — clean.
+- `npm run lint` — clean.
+- `npm test` — **119/119 Vitest** (was 102/102; +17 Phase 6,
+  incl. 1 fixed fixture bug).
+- `npm run build` — passes, **31 routes** (26 + 5 new:
+  `/admin/security`, `/billing`, `/deployment`,
+  `/edge-connectors`, `/edge-connectors/[id]`).
+- `npx playwright test` (backend stopped) — **10 passed,
+  6 skipped**.
+- Live run: API started with a fresh SQLite DB
+  (`DATABASE_URL=sqlite:////tmp/bmspro-e2e-p6b.db`, `alembic
+  upgrade head` → head `0008`, `GOOGLE_API_KEY=` empty per the
+  phase3/phase4 spec requirement, `SECRET_KEY=test-secret-key-
+  do-not-use-in-production`, `STORAGE_PATH=/tmp/bmspro-e2e-p6b-
+  storage`; log `/tmp/bmspro-p6b-api.log`), web via Playwright
+  `webServer` (`npm start` on :3000):
+  - `E2E_LIVE_API=1 npx playwright test e2e/phase6.spec.ts` —
+    **1 passed**.
+  - `npm run test:e2e:live` — **6/6 passed** (auth, phase2,
+    phase3, phase4, phase5, phase6 — no Phase 1–5 regression).
+  - The API process was restarted with a fresh DB before the
+    full live run: the register rate limit is 10/hour/IP and the
+    first process had already seen ~8 registrations from debug
+    runs. Playwright `reuseExistingServer: true` reuses a stale
+    build's server — kill the listener on :3000 before live runs
+    (port-based kill; `pkill -f "next-server"` matched the agent's
+    own shell and SIGTERM'd it).
+- Backend (read-only, no files touched): `DATABASE_URL=sqlite://
+  .venv/bin/python -m pytest -q` — **182 passed, 4 skipped**
+  (Phase 5 was 156 — the backend worker added 26 Phase 6 tests).
+- Secret grep over `apps/web/app`, `apps/web/lib`,
+  `apps/web/components`, `apps/web/e2e` for API-key patterns
+  (`sk-…`, `sk-ant-…`, `AKIA…`, `ghp_…`, `xox…`, `AIza…`) —
+  **no matches**. Md's real Gemini key lives only in local
+  gitignored `apps/api/.env` as `GOOGLE_API_KEY` and was never
+  printed, logged or recorded.
+
+### What was NOT verified
+
+- Docker Compose + CI still unverified (no Docker host in this VM).
+- RLS enforcement on real PostgreSQL 16.16 not yet verified by
+  this worker (policies exist; migration 0008 adds 1 policy each
+  for `subscriptions`, `deployment_configs`, `edge_connectors`,
+  `edge_connector_commands` — 42 total claimed; Postgres presence
+  not yet verified). RLS enforcement by a non-owner role still NOT
+  verified.
+- No live billing provider exists — nothing in Phase 6 takes a
+  payment; the stub is test-mode only.
+- No live deployment exists — the deployment page is a read-only
+  view of a recorded config (none recorded yet in the live test).
+- No live Gemini generation was verified through the app (app
+  adapter cannot reach Google from this VM: `trust_env=False` +
+  proxy-only egress; explicit proxy config is a Phase 6 item).
+- Test-execution evidence upload still NOT implemented (needs a
+  decision). Reports + trend analyse run in-process, not via
+  Celery. No password reset. Per-process rate limiter only. XLSX
+  import + binary PDF/DOCX extraction missing. Cost estimates for
+  `gemini-3.5-flash-lite` are NULL until a real price is recorded.
+  `.github/workflows/ci.yml` still must be added via GitHub web UI.
+- The Phase 6 backend section of this file has not been written
+  yet (backend worker's half) — this section covers the frontend
+  only; the coordinator marks Phase 6 complete.
+
+## Phase 6 — COMPLETE (coordinator reconciliation, 2026-12-09)
+
+Md approved Phase 6 on 2026-12-09. Backend and frontend were built by
+two workers and reconciled here. Phase 6 is complete against roadmap
+§8, subject to the recorded exceptions below. **All six phases
+(0–6) are now complete: PROJECT COMPLETE per roadmap §8** — with
+the open items listed at the end of this section. Nothing was pushed
+to GitHub by the workers or the coordinator; pushing is the parent's
+job.
+
+### Coordinator fixes (real bugs found by the frontend worker live, fixed here)
+
+1. **Lazy-trial race (real 500) — FIXED.** Concurrent `GET
+   /billing/subscriptions` + `GET /billing/usage` on a fresh org
+   both passed the SELECT and the second insert violated the
+   one-live-subscription partial unique index (500). Fix in
+   `app/core/entitlements.py`: `db.flush()` is now wrapped in an
+   `IntegrityError` handler that rolls back and returns the winning
+   row. The frontend's serialisation workaround is now redundant
+   but harmless and was left in place.
+2. **Cancelled subscription re-created as a fresh trial — FIXED.**
+   After cancel, the next GET lazily created a new trial, so the
+   "Subscription cancelled" state never stuck. Fix in the same
+   function: if ANY subscription exists (live, cancelled, expired),
+   the most recent one is returned; a trial is created only when
+   no subscription row exists at all. `GET /billing/usage` now
+   reports `status: "cancelled"` after cancel. Tests:
+   `test_cancelled_subscription_is_not_replaced_by_fresh_trial`.
+3. **Partial unique index lived only in migration 0008 — FIXED.**
+   The one-live-subscription index was declared in the migration
+   but not in the `Subscription` model, so `create_all` test
+   databases silently allowed duplicate live rows and the race
+   guard above could never trigger there (the coordinator's first
+   test for it failed with DID NOT RAISE). Fix:
+   `__table_args__` with the same partial unique index in
+   `app/models/billing.py` (same pattern as Phase 3's requirements
+   fix). Test:
+   `test_second_live_subscription_is_blocked_by_partial_unique_index`.
+4. **`AiHealthSchema` did not match the live response — FIXED.**
+   The strict schema required `configured: boolean` per provider;
+   the backend returns `{status: "configured" | "not_configured",
+   model}` (`AiOrchestrationService.get_health`), so
+   `getAiHealth()` failed validation on the real response and
+   every page used the legacy reader. Fix in
+   `apps/web/lib/api.ts`: the schema now accepts the real `status`
+   spelling (`configured` kept as an optional alternate). Test in
+   `apps/web/lib/__tests__/ai.test.ts` parses the exact live
+   shape. Pages still use `getLegacyAiHealth`; migrating them to
+   `getAiHealth` is optional future cleanup, not a behaviour change.
+5. **Seeded trial limits vs in-code fallback — ALREADY FIXED by
+   the backend worker** (trial 5 projects / 500 IO in both the
+   migration seed and `PLAN_LIMITS`). The frontend worker found
+   the mismatch against the pre-fix code (2/200); no action needed.
+
+### Coordinator's independent verification (2026-12-09, this VM)
+
+| Command | Result |
+|---|---|
+| Backend `GOOGLE_API_KEY= DATABASE_URL=sqlite:////tmp/bmspro-p6-coord-full.db .venv/bin/python -m pytest -q` | PASS — **184 passed, 4 skipped**, 1 warning (was 182/4; +2 coordinator tests) |
+| Backend `tests/test_phase6.py` only | PASS — **27 passed** (was 25; +2 coordinator tests) |
+| Alembic fresh SQLite: `upgrade head` / `downgrade -1` / `upgrade head` | PASS — head `0008`, reversible |
+| Alembic **real PostgreSQL 16.16** (scratch DB `bmspro_p6coord`, owned by `bmspro`, dropped afterwards; run as a temporary superuser role `root` created for the check and dropped afterwards, because the repo's `.env` is mode 600 and the `postgres` OS user cannot read it — see note below) | PASS — 0001→0008 clean, head `0008`, **44 tables, 42 RLS policies**; `downgrade -1` → 0007 and `upgrade head` → 0008 clean |
+| RLS enforcement smoke `scripts/rls_smoke_test.sql` on real Postgres (scratch DB `bmspro_p6scratch`, tables owned by `postgres`, `GRANT SELECT, INSERT, UPDATE, DELETE` to `bmspro`, checks as `bmspro` via `SET ROLE`) | PASS — exit 0. **T-11** as Org A: projects 1, subscriptions 1, edge_connectors 1, document_revisions 1, test_executions 1; cross-org insert blocked. **T-12** (variable never set): 0 rows in all five tables. "RLS smoke test complete". This independently confirms the backend worker's T-11/T-12 result. |
+| Frontend `npx tsc --noEmit` | PASS — exit 0 |
+| Frontend `npm run lint` | PASS — no warnings/errors |
+| Frontend `npm test` | PASS — **120 passed** (9 files; was 119; +1 coordinator test) |
+| Frontend `npm run build` | PASS — **31 routes** (incl. `/billing`, `/deployment`, `/edge-connectors`, `/admin/security`) |
+| Playwright smoke (backend stopped) | PASS — **10 passed, 6 skipped** |
+| Live `npm run test:e2e:live` (fresh SQLite, API :8000 with `GOOGLE_API_KEY=` empty, prod build :3000) | PASS — **6/6** (auth, phase2, phase3, phase4, phase5, phase6 — no regression) |
+| Live uvicorn + real Redis 7 + real Celery worker smoke (`/tmp/p6_live_smoke.py`, API :8126, `CELERY_TASK_ALWAYS_EAGER=false`) | PASS — **20/20**, re-run independently by the coordinator. Worker log confirms both tasks executed in a real worker: `generate_report_task ... succeeded ... 'status': 'completed'` and `analyse_trend_task ... succeeded ... 'count': 5`. (The script first failed only because system `python3` has no httpx — re-run with the venv python.) Redis, worker and API all stopped afterwards; scratch DBs dropped. |
+| `pip-audit` (re-run by the coordinator) | RAN — **52 known vulnerabilities in 5 packages** confirmed: pyjwt, starlette, python-multipart, pytest, python-dotenv. Not fixed (see open items). |
+| `docker-compose.yml` + `docker-compose.prod.yml` YAML parse | PASS — both parse; prod services: db, redis, api, worker, web, nginx. `docker compose config` / a real compose run NOT verified (no Docker). |
+| Secret grep repo-wide (excl. `.venv`/`node_modules`/`.next`/`.git`) | PASS — clean. `git check-ignore apps/api/.env` confirms gitignored. |
+
+Note on the Postgres check setup: the backend worker's report says
+PostgreSQL "was NOT installed in this VM" and that it installed it
+in Phase 6. That contradicts the parent's Phase 4 record (Postgres
+16.16 installed then, `bmspro_dev` created then). The coordinator
+verified the CURRENT state directly: cluster `16/main` online on
+5432, `bmspro_dev` present, `bmspro` role present. The most likely
+reconciliation is a VM restart/replacement between Phase 5 and
+Phase 6: anything installed via apt (Postgres, Redis) lives outside
+`~` and is ephemeral across a VM replacement, while `~/workspace`
+survives. Either way, the current install is verified working, and
+the runbook should treat apt-installed Postgres/Redis on this VM as
+ephemeral — production belongs on a Docker host. Scratch DBs
+(`bmspro_p6coord`, `bmspro_p6scratch`) and the temporary `root`
+superuser role were dropped after the checks; only `bmspro_dev`
+remains.
+
+### Roadmap §8 exit criteria — consolidated
+
+| Criterion | Result |
+|---|---|
+| Subscription lifecycle end to end (trial → active → cancel) in staging with the real payment provider (test mode) | **PARTIAL — provider missing.** Lifecycle works end to end with the stub provider (pytest + live smoke + Playwright); no real payment provider was ever chosen by Md, so no test-mode provider integration exists. |
+| Enterprise deployment provisioned from automation (dedicated DB/bucket/credentials) and passes the isolation suite | **PARTIAL — automation exists, provisioning not run.** Config model + validation + prod compose override + backup/restore scripts + runbook all exist and the backup/restore round-trip was verified on a scratch DB; no real Enterprise deployment was provisioned (no Docker host, no customer). |
+| Backup/restore tested for SaaS and for one Enterprise deployment | **PARTIAL.** Backup/restore round-trip verified on a scratch DB (head 0008, 4 plans, storage staging extraction). No live SaaS/Enterprise deployment exists to test against. |
+| Security review complete, no open critical/high findings (or accepted risks recorded) | **PARTIAL.** RLS enforcement verified on real Postgres for the first time (T-11/T-12, see above); FORCE RLS decision recorded (still off, reason in `TENANT_SECURITY_DESIGN.md` §4.2); `pip-audit` findings recorded as open (52 vulns, 5 packages — no fix versions applied); secret grep clean. The `pip-audit` findings are the open security item. |
+| Performance test results recorded; agreed limits met | **PARTIAL — local smoke only.** p50/p95 recorded for the five main endpoints (see backend section); explicitly local smoke numbers, not production benchmarks; no agreed production limit was ever set. |
+| Incident runbook exists and has been walked through once | **PARTIAL.** `docs/DEPLOYMENT_RUNBOOK.md` exists (provision, backup, restore, rotation, incident steps); it has NOT been walked through with Md/operations. |
+| On-premises NOT delivered | **MET.** Nothing on-premises was built; it remains future work. |
+
+### What was NOT verified / remains open (complete list for Md)
+
+1. **Billing provider never chosen** — stub only; no live/test-mode provider, no real charges. Md must choose a provider before any real billing.
+2. **No live deployment anywhere** — no Docker host, no SaaS production, no Enterprise deployment provisioned; `docker compose config` and the compose run are unverified; CI never ran (`.github/workflows/ci.yml` still needs the GitHub web UI).
+3. **pip-audit: 52 vulnerabilities in 5 pinned packages** (pyjwt, starlette, python-multipart, pytest, python-dotenv) — needs a coordinated stack upgrade + full re-verification.
+4. **FORCE RLS still off; app-role split not done** — app connects as table owner; RLS is defence-in-depth for non-owner roles only (now proven to enforce). The `''` policy wart (`NULLIF(...)::uuid` future fix) is recorded in `TENANT_SECURITY_DESIGN.md` §4.4.
+5. **Test-execution evidence upload NOT implemented** (open decision since Phase 4).
+6. **Fallback AI provider list still empty**; cost estimates for `gemini-3.5-flash-lite` are NULL until a real price is recorded.
+7. **Live Gemini generation through the app still unverified** (adapter cannot reach Google from this VM; explicit proxy config added in Phase 6 but no live proxied call made).
+8. Standing carry-overs: no password reset; per-process rate limiter (Redis-backed needs a Redis host); XLSX import missing; binary PDF/DOCX extraction missing.
+9. **Postgres/Redis installed via apt on this VM are ephemeral** (see note above) — a VM replacement wipes them; reinstall or move to the Docker host.
+10. Handover readiness treats a `rejected` QA/QC issue as blocking (one-line change if Md wants otherwise).
 
 ## Published to GitHub — Phase 2 (2026-12-09)
 

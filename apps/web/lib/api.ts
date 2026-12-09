@@ -278,7 +278,19 @@ export const AiHealthSchema = z.object({
   default_model: z.string().nullable().optional(),
   status: z.string(),
   providers: z
-    .record(z.object({ configured: z.boolean(), model: z.string().nullable().optional() }))
+    .record(
+      z.object({
+        /** The gateway reports `{status: "configured" | "not_configured"}` (see
+        AiOrchestrationService.get_health). `configured` is accepted as an
+        alternate spelling for tolerance. Coordinator fix (Phase 6): the
+        strict schema previously required `configured: boolean`, which the
+        live endpoint never returns — `getAiHealth()` failed validation on
+        the real response, so every page used the legacy reader instead. */
+        status: z.string().optional(),
+        configured: z.boolean().optional(),
+        model: z.string().nullable().optional(),
+      }),
+    )
     .optional(),
 });
 export type AiHealth = z.infer<typeof AiHealthSchema>;
@@ -3681,4 +3693,386 @@ export async function signOffHandoverPackage(
     init: { method: "POST", ...jsonBody(note ? { note } : {}) },
     organisationId,
   });
+}
+
+// ------------------------------------------------- Phase 6: billing, edge, deployment, security, audit
+// API_SPECIFICATION.md §29 (billing) and §31 (audit); DATABASE_SCHEMA.md
+// §13.1 (subscription_records) and §14 (audit_records);
+// FINAL_ARCHITECTURE.md §13 (Edge Connector — foundations only);
+// DEPLOYMENT_ARCHITECTURE.md §4/§7 (deployment config, backup/retention).
+//
+// Shapes below are the REAL Phase 6 backend contracts, read from
+// apps/api/app/api/v1/billing.py, deployment.py and
+// apps/api/app/schemas/{billing,deployment}.py (2026-12-09) — not the
+// Phase 0 spec text, which differs in several places:
+// - Plans are flat DB rows: {id, key, name, description, seats,
+//   max_projects, max_io_points, ai_calls_per_month, is_active} —
+//   there is no `limits` object. Limits (trial 3 seats/5 projects/
+//   500 IO/100 AI calls; starter 5/5/1000/500; professional 25/25/
+//   10000/5000; enterprise 100/100/100000/50000) are seeded by
+//   migration 0008. NOTE: the seeded trial row (5 projects / 500 IO)
+//   differs from the in-code PLAN_LIMITS fallback in
+//   app/models/billing.py (2 projects / 200 IO) — the UI shows the
+//   seeded catalogue the API returns.
+// - Subscriptions carry `plan_key` (not `plan`) and `billing_provider`
+//   ("stub" — the only provider; no live billing provider exists).
+//   Create/change-plan bodies carry `plan_key` (not `plan`).
+// - GET /billing/subscriptions LAZILY CREATES a 14-day trial when the
+//   organisation has none — it does not 404. GET /billing/usage
+//   returns the quotas directly (ai_calls_quota, projects_limit,
+//   seats_limit, io_points_limit).
+// - Deployment config lives at /deployment-configs/current (404 = no
+//   config recorded yet, not "API missing") and stores REFERENCES BY
+//   NAME ONLY — the API rejects anything that looks like a secret, a
+//   URL or a connection string.
+// - Edge connectors live at /edge-connectors (page envelope). Create
+//   body is {name, outbound_only, read_only, allowlist} — no
+//   description field. Health is a POST (report), not a GET history:
+//   history is read from the audit log (action=update,
+//   resource_type=edge_connector, details.event="health_report").
+// - There is NO /security/status endpoint in the backend: the
+//   security page shows the documented RLS statement instead (see
+//   lib/phase6.ts RLS_DOCUMENTED_STATEMENT).
+//
+// Honesty rules for this section:
+// - No endpoint here accepts or returns card data or payment tokens
+//   (API §29). There is no billing provider connected, so the billing
+//   page says so plainly — "test mode, no payment is taken".
+// - A 404 from a route that does not exist in this deployment means
+//   the API is not deployed yet — the pages catch it (see
+//   lib/phase6.ts isNotFoundError) and show an honest "not available
+//   yet" state instead of inventing data. Clients do NOT fall back to
+//   demo data. (A 404 from /deployment-configs/current or a scoped
+//   item route means "no such record", not "API missing" — the pages
+//   distinguish the two.)
+// - Deployment config and security status are read-only displays. No
+//   secret is ever rendered: lib/phase6.ts deploymentDisplayValue
+//   masks secret-like keys even if an API ever returned them.
+
+export const PlanSchema = z.object({
+  ai_calls_per_month: z.number(),
+  description: z.string().nullable().optional(),
+  id: z.string(),
+  is_active: z.boolean().optional(),
+  key: z.string(),
+  /** Tolerated only: the real API returns flat limit fields, not a limits object. */
+  limits: z.record(z.unknown()).optional(),
+  max_io_points: z.number(),
+  max_projects: z.number(),
+  name: z.string(),
+  seats: z.number(),
+});
+export type Plan = z.infer<typeof PlanSchema>;
+
+export const SubscriptionSchema = z.object({
+  billing_provider: z.string().optional(),
+  cancelled_at: z.string().nullable().optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  current_period_end: z.string().nullable().optional(),
+  current_period_start: z.string().nullable().optional(),
+  external_customer_id: z.string().nullable().optional(),
+  external_subscription_id: z.string().nullable().optional(),
+  id: z.string(),
+  organisation_id: z.string(),
+  plan_key: z.string(),
+  seats: z.number().nullable().optional(),
+  status: z.string(),
+  subscription_metadata: z.record(z.unknown()).optional(),
+  trial_ends_at: z.string().nullable().optional(),
+  updated_at: z.string().optional(),
+});
+export type Subscription = z.infer<typeof SubscriptionSchema>;
+
+export const BillingUsageSchema = z.object({
+  ai_calls: z.number(),
+  ai_calls_quota: z.number(),
+  ai_calls_remaining: z.number(),
+  ai_tokens: z.number(),
+  cost_estimate: z.number().nullable().optional(),
+  currency: z.string().optional(),
+  io_points_limit: z.number(),
+  io_points_used: z.number(),
+  plan_key: z.string(),
+  projects_limit: z.number(),
+  projects_used: z.number(),
+  seats_limit: z.number(),
+  seats_used: z.number(),
+  status: z.string(),
+});
+export type BillingUsage = z.infer<typeof BillingUsageSchema>;
+
+/** Zod schema for a list that may be a bare array or a page envelope. */
+export function listResponseSchema<T>(itemSchema: z.ZodType<T>): z.ZodType<T[]> {
+  return z
+    .union([z.array(itemSchema), pageSchema(itemSchema)])
+    .transform((v) => (Array.isArray(v) ? v : v.items)) as z.ZodType<T[]>;
+}
+
+/** List available plans (any member). 404 = the billing API is not deployed yet. */
+export async function listPlans(organisationId?: string): Promise<Plan[]> {
+  return requestJson("/api/v1/billing/plans", listResponseSchema(PlanSchema), { organisationId });
+}
+
+/** Active subscription for the active organisation (owner/billing_admin/admin).
+ *  NOTE: the backend lazily creates a 14-day trial when none exists, so this
+ *  does not 404 for a valid organisation — a 404 here means the route is
+ *  not deployed yet. */
+export async function getSubscription(organisationId?: string): Promise<Subscription> {
+  return requestJson("/api/v1/billing/subscriptions", SubscriptionSchema, { organisationId });
+}
+
+/** Start a subscription on a plan (owner/billing_admin). Body: {plan_key}. 201.
+ *  When a live subscription already exists this changes its plan instead. */
+export async function createSubscription(planKey: string, organisationId?: string): Promise<Subscription> {
+  return requestJson("/api/v1/billing/subscriptions", SubscriptionSchema, {
+    init: { method: "POST", ...jsonBody({ plan_key: planKey }) },
+    organisationId,
+  });
+}
+
+/** Change plan: POST /subscriptions/{id}/change-plan {plan_key}. 409 if already on that plan. */
+export async function changePlanSubscription(
+  subscriptionId: string,
+  planKey: string,
+  organisationId?: string,
+): Promise<Subscription> {
+  return requestJson(`/api/v1/billing/subscriptions/${encodeURIComponent(subscriptionId)}/change-plan`, SubscriptionSchema, {
+    init: { method: "POST", ...jsonBody({ plan_key: planKey }) },
+    organisationId,
+  });
+}
+
+/** Cancel: POST /subscriptions/{id}/cancel. 409 if already cancelled. */
+export async function cancelSubscription(subscriptionId: string, organisationId?: string): Promise<Subscription> {
+  return requestJson(`/api/v1/billing/subscriptions/${encodeURIComponent(subscriptionId)}/cancel`, SubscriptionSchema, {
+    init: { method: "POST", ...jsonBody({}) },
+    organisationId,
+  });
+}
+
+/** Usage summary for the current period, quotas included (owner/billing_admin/admin). */
+export async function getBillingUsage(organisationId?: string): Promise<BillingUsage> {
+  return requestJson("/api/v1/billing/usage", BillingUsageSchema, { organisationId });
+}
+
+// ------------------------------------------------- Phase 6: edge connectors (foundations only)
+// FINAL_ARCHITECTURE.md §13 + IMPLEMENTATION_ROADMAP.md §8: the Edge
+// Connector is foundations only in Phase 6 — no live device connection,
+// no connector release. These endpoints register connector identities
+// and record health reports for the future connector; if the backend
+// has not deployed them yet the page shows the foundations note and no
+// registration form. Nothing here contacts a device.
+//
+// Real contract (apps/api/app/api/v1/deployment.py,
+// apps/api/app/schemas/deployment.py): create body is
+// {name, outbound_only, read_only, allowlist} — no description field.
+// Health is a POST that records last_seen_at + last_health (there is
+// no GET health-history endpoint); history is read from the audit log
+// (action=update, resource_type=edge_connector,
+// details.event="health_report"). Commands are stored as `pending` and
+// never executed; read-only connectors refuse every command (403).
+
+export const EdgeConnectorSchema = z.object({
+  allowlist: z.array(z.string()).optional(),
+  created_at: z.string().optional(),
+  created_by: z.string().nullable().optional(),
+  id: z.string(),
+  last_health: z.record(z.unknown()).nullable().optional(),
+  last_seen_at: z.string().nullable().optional(),
+  name: z.string(),
+  organisation_id: z.string(),
+  outbound_only: z.boolean(),
+  read_only: z.boolean(),
+  status: z.string(),
+  updated_at: z.string().optional(),
+});
+export type EdgeConnector = z.infer<typeof EdgeConnectorSchema>;
+
+export const EdgeConnectorCommandSchema = z.object({
+  command: z.string(),
+  connector_id: z.string(),
+  created_at: z.string(),
+  created_by: z.string().nullable().optional(),
+  id: z.string(),
+  organisation_id: z.string(),
+  payload: z.record(z.unknown()).optional(),
+  status: z.string(),
+  updated_at: z.string(),
+});
+export type EdgeConnectorCommand = z.infer<typeof EdgeConnectorCommandSchema>;
+
+export type EdgeConnectorInput = {
+  name: string;
+  outbound_only?: boolean;
+  read_only?: boolean;
+  allowlist?: string[];
+};
+
+/** List connectors (page envelope; owner/admin/engineer may register, any member may read). */
+export async function listEdgeConnectors(
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<EdgeConnector>> {
+  return requestJson(`/api/v1/edge-connectors${listParams(page, pageSize)}`, pageSchema(EdgeConnectorSchema), {
+    organisationId,
+  });
+}
+
+export async function registerEdgeConnector(
+  input: EdgeConnectorInput,
+  organisationId?: string,
+): Promise<EdgeConnector> {
+  return requestJson("/api/v1/edge-connectors", EdgeConnectorSchema, {
+    init: {
+      method: "POST",
+      ...jsonBody({
+        allowlist: input.allowlist ?? [],
+        name: input.name,
+        outbound_only: input.outbound_only ?? true,
+        read_only: input.read_only ?? true,
+      }),
+    },
+    organisationId,
+  });
+}
+
+export async function getEdgeConnector(connectorId: string, organisationId?: string): Promise<EdgeConnector> {
+  return requestJson(`/api/v1/edge-connectors/${encodeURIComponent(connectorId)}`, EdgeConnectorSchema, {
+    organisationId,
+  });
+}
+
+/**
+ * Report health for a connector (owner/admin/engineer). In Phase 6 the
+ * connector itself does not exist, so this records a health report made
+ * by an authenticated user; a future connector would call the same
+ * endpoint. Sets last_seen_at + last_health and audits the report.
+ */
+export async function reportEdgeConnectorHealth(
+  connectorId: string,
+  status: "active" | "offline",
+  organisationId?: string,
+): Promise<EdgeConnector> {
+  return requestJson(`/api/v1/edge-connectors/${encodeURIComponent(connectorId)}/health`, EdgeConnectorSchema, {
+    init: { method: "POST", ...jsonBody({ details: {}, status }) },
+    organisationId,
+  });
+}
+
+/** Queued commands for a connector (page envelope). Stored as `pending` — nothing executes them. */
+export async function listEdgeConnectorCommands(
+  connectorId: string,
+  organisationId?: string,
+  page: number = 1,
+  pageSize: number = 20,
+): Promise<Page<EdgeConnectorCommand>> {
+  return requestJson(
+    `/api/v1/edge-connectors/${encodeURIComponent(connectorId)}/commands${listParams(page, pageSize)}`,
+    pageSchema(EdgeConnectorCommandSchema),
+    { organisationId },
+  );
+}
+
+// ------------------------------------------------- Phase 6: deployment config (read-only display)
+// DEPLOYMENT_ARCHITECTURE.md §4 (env vars) and §7 (backup/retention).
+// Real contract (apps/api/app/api/v1/deployment.py): the current config
+// is GET /deployment-configs/current — 404 means NO CONFIG RECORDED
+// YET for this organisation, not "API missing". Values are REFERENCES
+// BY NAME ONLY (database_ref, storage_bucket_ref, redis_ref,
+// ai_credentials_ref) — the API rejects anything that looks like a
+// secret, a URL or a connection string, so these names are safe to
+// display. The page is read-only (create/update are owner/admin
+// operator actions outside this UI); it also shows the live values the
+// API does expose (organisation edition/retention, API health, AI
+// health) when no config is recorded.
+
+export const DeploymentConfigSchema = z.object({
+  ai_credentials_ref: z.string().nullable().optional(),
+  backup_retention_days: z.number().nullable().optional(),
+  backup_schedule_cron: z.string().nullable().optional(),
+  created_at: z.string(),
+  created_by: z.string().nullable().optional(),
+  database_ref: z.string().nullable().optional(),
+  edition: z.string(),
+  id: z.string(),
+  notes: z.string().nullable().optional(),
+  organisation_id: z.string(),
+  redis_ref: z.string().nullable().optional(),
+  storage_bucket_ref: z.string().nullable().optional(),
+  updated_at: z.string(),
+});
+export type DeploymentConfig = z.infer<typeof DeploymentConfigSchema>;
+
+/** Current deployment config for the active organisation (any member). 404 = none recorded yet. */
+export async function getDeploymentConfig(organisationId?: string): Promise<DeploymentConfig> {
+  return requestJson("/api/v1/deployment-configs/current", DeploymentConfigSchema, { organisationId });
+}
+
+// ------------------------------------------------- Phase 6: security status (read-only display)
+// TENANT_SECURITY_DESIGN.md §4/§13. NO security-status endpoint exists
+// in the Phase 6 backend — the security page therefore shows the
+// documented statement from lib/phase6.ts (RLS_DOCUMENTED_STATEMENT)
+// instead of calling an endpoint that does not exist. This client is
+// kept for the day the backend adds one; it is not used by any page
+// today (a 404 would mean "not deployed", not "insecure").
+
+export const SecurityStatusSchema = z
+  .object({
+    force_rls: z.boolean().nullable().optional(),
+    policies_count: z.number().nullable().optional(),
+    rls_enabled: z.boolean().nullable().optional(),
+    tables_with_rls: z.number().nullable().optional(),
+  })
+  .catchall(z.unknown());
+export type SecurityStatus = z.infer<typeof SecurityStatusSchema>;
+
+export async function getSecurityStatus(organisationId?: string): Promise<SecurityStatus> {
+  return requestJson("/api/v1/security/status", SecurityStatusSchema, { organisationId });
+}
+
+// ------------------------------------------------- Phase 6: audit log (API_SPECIFICATION.md §31)
+// Read-only; owner/admin only; page envelope; filters action /
+// resource_type / resource_id / user_id. Sort is created_at DESC only.
+
+export const AuditRecordSchema = z.object({
+  action: z.string(),
+  actor_type: z.string(),
+  created_at: z.string(),
+  details: z.record(z.unknown()).optional(),
+  id: z.string(),
+  ip_address: z.string().nullable().optional(),
+  organisation_id: z.string().nullable().optional(),
+  resource_id: z.string().nullable().optional(),
+  resource_type: z.string(),
+  user_agent: z.string().nullable().optional(),
+  user_id: z.string().nullable().optional(),
+});
+export type AuditRecord = z.infer<typeof AuditRecordSchema>;
+
+export type AuditListParams = {
+  action?: string;
+  page?: number;
+  pageSize?: number;
+  resource_id?: string;
+  resource_type?: string;
+  user_id?: string;
+};
+
+export async function listAudit(params: AuditListParams, organisationId?: string): Promise<Page<AuditRecord>> {
+  const query = new URLSearchParams();
+  query.set("page", String(params.page ?? 1));
+  query.set("page_size", String(params.pageSize ?? 20));
+  if (params.action) query.set("action", params.action);
+  if (params.resource_type) query.set("resource_type", params.resource_type);
+  if (params.resource_id) query.set("resource_id", params.resource_id);
+  if (params.user_id) query.set("user_id", params.user_id);
+  return requestJson(`/api/v1/audit?${query.toString()}`, pageSchema(AuditRecordSchema), {
+    organisationId,
+  });
+}
+
+export async function getAudit(auditId: string, organisationId?: string): Promise<AuditRecord> {
+  return requestJson(`/api/v1/audit/${encodeURIComponent(auditId)}`, AuditRecordSchema, { organisationId });
 }

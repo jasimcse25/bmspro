@@ -293,6 +293,18 @@ Any variable added later must be added to `.env.example` in the same change, wit
 
 ## 7. Backup and Retention
 
+**Phase 6 (2026-12-09):** backup/restore is implemented and tested
+locally — see `docs/DEPLOYMENT_RUNBOOK.md` (§3 backup, §4 restore +
+restore-verification procedure) and `scripts/backup.sh` /
+`scripts/restore.sh`. The scripts were verified end-to-end on a
+scratch PostgreSQL 16 database in this VM (dump → restore into a
+staging DB → Alembic head `0008`, 4 seeded plans, storage archive
+extracted to staging only). Production override:
+`docker-compose.prod.yml` (only nginx exposes 80/443; api 2
+replicas; `worker` service running Celery `-Q reports,trends`).
+YAML parses; `docker compose config` / a real compose run was NOT
+verified here (no Docker in this VM).
+
 ### 7.1 Postgres
 
 | Item | SaaS | Enterprise Private Cloud |
@@ -323,7 +335,7 @@ Any variable added later must be added to `.env.example` in the same change, wit
 
 ## 8. CI/CD (GitHub Actions)
 
-Workflows live in `.github/workflows/`. The pipeline below is the Phase 0 baseline; Phase 1 implements it.
+Workflows live in `.github/workflows/`. The pipeline below is the Phase 0 baseline; Phase 1 implements it. **Phase 6 note (2026-12-09):** no CI step change was needed for Phase 6 — the backend job already installs `requirements.txt`, runs pytest (which now includes `test_phase6.py` and the gated `test_rls_postgres.py`, skipped without `BMSPRO_PG_URL`), and checks migrations on SQLite. The Postgres migration check (§8.1 step 4) and the RLS enforcement test still need a Postgres service container in CI — the `migration-check` job in `ci.yml` remains a placeholder. `ci.yml` still needs adding via the GitHub web UI.
 
 ### 8.1 Pull-request pipeline (`ci.yml` — on every PR)
 

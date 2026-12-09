@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit
 from app.core.database import get_db
+from app.core.entitlements import check_seat_limit
 from app.core.pagination import Page, paginate, paginate_list
 from app.core.security import ROLES, TenantContext, get_current_user, resolve_tenant
 from app.core.tokens import user_organisations
@@ -217,6 +218,8 @@ def invite_member(
     )
     if existing is not None:
         raise HTTPException(status_code=409, detail="User is already a member of this organisation")
+    # Phase 6: plan seat limit, enforced server-side (403 when exceeded).
+    check_seat_limit(db, org_id)
     # Restore a previously removed membership instead of duplicating it.
     removed = (
         db.query(Membership)

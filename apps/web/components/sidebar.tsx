@@ -12,6 +12,10 @@ const NAV = [
   { href: "/io-list", label: "IO List" },
   { href: "/documents", label: "Documents" },
   { href: "/ai", label: "AI Gateway" },
+  { href: "/billing", label: "Billing" },
+  { href: "/deployment", label: "Deployment" },
+  { href: "/edge-connectors", label: "Edge Connectors" },
+  { href: "/admin/security", label: "Security (Admin)" },
   { href: "/settings", label: "Settings" },
 ];
 
@@ -40,7 +44,7 @@ export function Sidebar() {
         <span className="block text-base font-bold tracking-tight text-slate-100">
           BMS Engineering <span className="text-sky-400">Pro AI</span>
         </span>
-        <span className="mt-1 block text-xs text-slate-500">Phase 5 · Siemens/Desigo, graphics, alarms, trends, QA/QC, handover</span>
+        <span className="mt-1 block text-xs text-slate-500">Phase 6 · Subscriptions, deployment, edge foundations &amp; security</span>
       </Link>
       <nav className="flex flex-col gap-1 p-3" aria-label="Main navigation">
         {NAV.map((item) => {

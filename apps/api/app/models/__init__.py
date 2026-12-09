@@ -1,9 +1,11 @@
 from app.models.ai import AiSession, AiUsageRecord
 from app.models.auth import AuditRecord, Invitation, RefreshToken
 from app.models.base import Base, TimestampedBase
+from app.models.billing import Subscription, SubscriptionPlan
 from app.models.building import Building
 from app.models.control_sequence import ControlSequence
 from app.models.controller import Controller
+from app.models.deployment import DeploymentConfig, EdgeConnector, EdgeConnectorCommand
 from app.models.document import Document, DocumentRevision
 from app.models.equipment import Equipment
 from app.models.hlc import HlcIoPoint, HlcRecord
@@ -61,6 +63,11 @@ __all__ = [
     "BacnetMapping",
     "ModbusMapping",
     "Report",
+    "SubscriptionPlan",
+    "Subscription",
+    "DeploymentConfig",
+    "EdgeConnector",
+    "EdgeConnectorCommand",
     "TestCase",
     "TestExecution",
     "TestCaseRequirement",

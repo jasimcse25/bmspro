@@ -1,0 +1,62 @@
+# Production compose override (Phase 6) — used WITH docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Production rules (DEPLOYMENT_ARCHITECTURE.md §§2, 6): only nginx is
+# internet-facing (80/443); postgres/redis/api ports are NOT exposed;
+# api runs 2 replicas; the worker is a separate service from the same
+# image; secrets come from the environment / secret store, never from
+# this file. This file was validated as YAML only — `docker compose
+# config` was never run in this VM (no Docker binary); run it on a
+# Docker host before first use (see docs/DEPLOYMENT_RUNBOOK.md §2).
+services:
+  db:
+    ports: []
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the deployment secret store}
+
+  redis:
+    ports: []
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD}"]
+
+  api:
+    ports: []
+    deploy:
+      replicas: 2
+    environment:
+      ENVIRONMENT: production
+      EDITION: ${EDITION:-saas}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY}
+      AI_HTTP_PROXY: ${AI_HTTP_PROXY:-}
+      AI_HTTPS_PROXY: ${AI_HTTPS_PROXY:-}
+      BILLING_PROVIDER: ${BILLING_PROVIDER:-stub}
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+
+  worker:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "-Q", "reports,trends"]
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  web:
+    ports: []
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?set NEXT_PUBLIC_API_URL}
+
+  nginx:
+    ports:
+      - "80:80"
+      - "443:443"

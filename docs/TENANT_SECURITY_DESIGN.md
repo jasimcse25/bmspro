@@ -179,6 +179,20 @@ Roles are **per-membership** (per organisation). A user can be an `engineer` in 
   by `resolve_tenant` / `require_roles` + the isolation tests) is the
   isolation mechanism in Phase 1; RLS is defence-in-depth. The
   application-role split + `FORCE RLS` is a Phase 6 hardening item.
+- **Phase 6 decision (2026-12-09): `FORCE RLS` is STILL NOT enabled**
+  (migration 0008 header + `DATABASE_SCHEMA.md` §15.7). Investigated
+  in Phase 6: the app still connects as the table owner, and enabling
+  `FORCE RLS` for the owner would break bootstrap flows (registration
+  inserts an organisation before any tenant context exists) and every
+  unauthenticated/system path touching tenant tables. Enabling it
+  requires a separate non-owner application role + a migration/seed
+  role + exemptions for bootstrap — a deployment-model change, not a
+  one-line flag. What Phase 6 *did* verify: RLS enforcement (T-11/T-12)
+  as a non-owner role on real PostgreSQL 16 (see §4.4) — the policies
+  do enforce isolation for any non-owner role, so the role split is
+  the remaining step, not the policies. Compensating controls unchanged:
+  application-level `organisation_id` filtering on every query + RLS
+  as defence-in-depth for non-owner roles.
 - A separate **bypass / admin role** exists only for migrations, seeding, and explicitly authorised operational tasks. It is never used by the API at runtime. Its use is audited at the infrastructure level.
 
 ### 4.3 What RLS is and is not
@@ -191,6 +205,34 @@ Roles are **per-membership** (per organisation). A user can be an `engineer` in 
 
 - The isolation test suite (§9) includes tests that run queries with the RLS variable set to Org A and assert that Org B rows are invisible even when the application filter is deliberately omitted in the test query (proving RLS, not just the filter).
 - CI runs migrations + RLS policies against a real Postgres 16 before the test suite.
+- **Phase 6 verification (2026-12-09, real PostgreSQL 16.16):**
+  T-11/T-12 are now verified by `tests/test_rls_postgres.py`
+  (gated on `BMSPRO_PG_URL`, skipped otherwise) and the manual
+  procedure `scripts/rls_smoke_test.sql`. Both check a directly-scoped
+  table (`projects`, plus Phase 6 `subscriptions` and
+  `edge_connectors`) and transitively-scoped tables
+  (`document_revisions`, `test_executions`).
+  **Critical precondition discovered in Phase 6:** RLS only
+  enforces for a non-owner role. Migrations run as the table owner
+  (`bmspro`) bypass RLS for that role — the first Phase 6 run as
+  owner showed 2/2 projects visible as Org A and the cross-org
+  insert NOT blocked. The verified setup therefore runs Alembic as
+  the `postgres` (migration) role (tables owned by `postgres`, with
+  `GRANT SELECT/INSERT/UPDATE/DELETE` to `bmspro`) and checks as
+  `bmspro` via `SET ROLE` — then T-11 shows exactly 1 row per table
+  as Org A, the cross-org insert is blocked (`new row violates
+  row-level security policy`), and T-12 shows 0 rows. This is the
+  production deployment shape the role split must reproduce.
+  **Second finding:** a session that explicitly sets
+  `app.current_organisation_id` to `''` errors inside the policy
+  (`invalid input syntax for type uuid: ""` — the `<> ''` guard does
+  not protect the cast, because Postgres may evaluate the cast
+  regardless of the guard); a session that never sets the variable
+  sees 0 rows (fail closed). T-12 therefore uses a fresh session
+  that never sets the variable. The app never sets `''`
+  (`resolve_tenant` raises before calling `set_tenant_context`
+  with no org), so this does not affect runtime. Future hardening:
+  `NULLIF(current_setting(...), '')::uuid` in the policies.
 
 ---
 
@@ -439,7 +481,7 @@ Phase 0 states the outline only; a full runbook is a Phase 6 deliverable.
 | Phase 3 | AI privacy gate enforced and tested; AI sessions/audit; no provider call without authorisation. **Phase 3 backend outcome (2026-12-09):** privacy gate enforced and spy-tested (zero provider calls on 422, verified live too); all new endpoints org-scoped with cross-org 404 tests (T-14); AI sessions + usage rows audit-logged (`ai_call` actions); per-org monthly AI quota (1000/month/org, 403 when exceeded); no provider credentials in any response or log (tested — real-key leakage test + repo secret grep). RLS *execution* (T-11/T-12) still not verified — no Postgres in the dev VM; migration 0004 RLS tests assert migration SQL/linearity only. |
 | Phase 4 | Offline-tool file validation; no live network path introduced without a security review. |
 | Phase 5 | Siemens/Desigo workspaces scoped like any other module; no integration claim without verification. **Phase 5 backend outcome (2026-12-09):** all 10 new tables get RLS policies in migration 0007 (direct or transitive via parent); every new endpoint is org-scoped via `resolve_tenant` + `organisation_id` filters with cross-org 404 tests (T-01–T-10 pattern) and viewer-write 403 tests for all seven new resource families; alarm state changes, handover sign-off, QA/QC comments and all creates/updates/deletes are audit-logged; alarm history and trend series are read only within the owning organisation. No live Siemens/Desigo network path exists (AST import-scan test, same pattern as Phase 4). RLS *execution* (T-11/T-12) still not verified — the Postgres checks ran as the table owner, which bypasses RLS without `FORCE RLS`. |
-| Phase 6 | Full security review, penetration-style isolation re-test, backup/restore test, incident runbook, dependency audit, production hardening (headers, HSTS, TLS). |
+| Phase 6 | Full security review, penetration-style isolation re-test, backup/restore test, incident runbook, dependency audit, production hardening (headers, HSTS, TLS). **Phase 6 backend outcome (2026-12-09):** RLS *execution* (T-11/T-12) **verified** on real PostgreSQL 16 as a non-owner role (see §4.4; precondition: migrations run as the migration role, checks as `bmspro` via `SET ROLE` — owner-run checks bypass RLS and proved it by failing first); `FORCE RLS` investigated and deliberately still NOT enabled (§4.2 — needs the app-role split); billing/deployment/edge tables all get RLS policies in migration 0008 (`subscription_plans` is the documented global-catalogue exception) and org-scoping + cross-org 404 + viewer-write 403 tests for every new resource family; plan limits enforced server-side (403 `entitlement_required`); deployment-config refs validated to name-only (no secrets); Edge Connector is registration/health only with no live network code (AST test, same pattern as Phase 4/5) and `actor_type='edge_connector'` reserved but never emitted; `pip-audit` run — 52 known vulnerabilities in 5 pinned packages (see `IMPLEMENTATION_STATUS.md` Phase 6, not fixed in this phase); backup/restore scripts + runbook tested end-to-end on a scratch DB (dump → restore → head `0008`, storage staging extraction). Not verified in this VM: no Docker host (compose never executed), no live penetration test, no TLS/HSTS production check. |
 
 ---
 

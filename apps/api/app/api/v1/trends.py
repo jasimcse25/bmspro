@@ -31,8 +31,6 @@ as anomalies by themselves.
 import base64
 import csv
 import io
-import math
-import statistics
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -46,6 +44,7 @@ from app.core.database import get_db
 from app.core.errors import ApiError
 from app.core.pagination import Page, paginate
 from app.core.security import TenantContext, require_roles, resolve_tenant
+from app.core.trend_analysis import compute_trend_analysis
 from app.models.graphics import TREND_QUALITIES, Trend, TrendSeries
 from app.models.io_point import IoPoint
 from app.schemas.graphics import (
@@ -335,47 +334,37 @@ def analyse_trend(project_id: str, trend_id: str,
         .order_by(TrendSeries.sampled_at.asc())
         .all()
     )
-    values = [float(r.value) for r in rows if r.value is not None]
-    bad_quality = sum(1 for r in rows if r.quality == "bad")
-    if values:
-        mean = statistics.fmean(values)
-        stddev = statistics.pstdev(values) if len(values) > 1 else 0.0
-    else:
-        mean = stddev = None
-    # Gap detection: expected interval from the trend, else the median
-    # observed interval; a gap is > 2x expected, capped at the first 50.
-    gaps: list[dict] = []
-    if len(rows) >= 2:
-        intervals = [(rows[i + 1].sampled_at - rows[i].sampled_at).total_seconds()
-                     for i in range(len(rows) - 1)]
-        expected = float(trend.interval_seconds) if trend.interval_seconds else statistics.median(intervals)
-        if expected and expected > 0:
-            for i, gap_seconds in enumerate(intervals):
-                if gap_seconds > 2 * expected:
-                    gaps.append({"from": rows[i].sampled_at.isoformat(),
-                                 "to": rows[i + 1].sampled_at.isoformat(),
-                                 "gap_seconds": gap_seconds})
-                    if len(gaps) >= 50:
-                        break
-    anomalies: list[dict] = []
-    if mean is not None and stddev is not None and stddev > 0:
-        lo, hi = mean - 3 * stddev, mean + 3 * stddev
-        for r in rows:
-            if r.value is not None and (float(r.value) < lo or float(r.value) > hi):
-                anomalies.append({"sampled_at": r.sampled_at.isoformat(),
-                                  "value": float(r.value),
-                                  "reason": f"value outside mean ± 3×stddev "
-                                            f"({lo:.2f} to {hi:.2f})"})
-    analysis = TrendAnalysis(
-        count=len(rows),
-        min=min(values) if values else None,
-        max=max(values) if values else None,
-        mean=mean,
-        stddev=stddev,
-        bad_quality_count=bad_quality,
-        gaps=gaps,
-        anomalies=anomalies,
-    )
+    # Phase 6: the computation lives in app/core/trend_analysis.py and
+    # is shared with the Celery task (app/workers/tasks.py). When a
+    # worker is available the endpoint dispatches there; otherwise it
+    # runs the same function in-process (see _run_trend_analysis below).
+    analysis = _run_trend_analysis(db, ctx, trend, rows)
+    return analysis
+
+
+def _run_trend_analysis(db: Session, ctx: TenantContext, trend: Trend,
+                        rows: list) -> TrendAnalysis:
+    """Run trend analysis through the Celery task when possible, else
+    in-process with the same shared computation. The task carries the
+    tenant context (organisation_id + user_id) and re-establishes it
+    before touching data (TENANT_SECURITY_DESIGN §2.7).
+
+    - `CELERY_TASK_ALWAYS_EAGER=true`: the task runs synchronously
+      in-process (tests / single-process dev).
+    - Otherwise the task is dispatched to Redis and awaited briefly
+      (30s); if the broker/worker is unreachable the endpoint falls
+      back to the in-process computation so the request still succeeds.
+    """
+    from app.workers.dispatch import run_task_or_none
+    from app.workers.tasks import analyse_trend_task
+
+    result = run_task_or_none(
+        analyse_trend_task, [trend.id, ctx.organisation_id, ctx.user.id], timeout=30)
+    if result is not None and "error" not in result:
+        db.expire(trend)
+        db.refresh(trend)
+        return TrendAnalysis(**result)
+    analysis = compute_trend_analysis(rows, trend.interval_seconds)
     trend.analysis_result = analysis.model_dump(mode="json")
     write_audit(db, action="update", resource_type="trend",
                 organisation_id=ctx.organisation_id, user_id=ctx.user.id,

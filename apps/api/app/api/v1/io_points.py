@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit
 from app.core.database import get_db
+from app.core.entitlements import check_io_point_limit
 from app.core.io_validation import (
     get_refs,
     resolve_row,
@@ -102,6 +103,8 @@ def create_io_point(
     db: Session = Depends(get_db),
 ):
     _scoped_project(db, ctx.organisation_id, project_id)
+    # Phase 6: plan IO-point limit, enforced server-side (403 when exceeded).
+    check_io_point_limit(db, ctx.organisation_id)
     if payload.tag:
         clash = (
             db.query(IoPoint)
@@ -327,6 +330,7 @@ async def import_io_points(
     errors_by_row = {issue["row"]: issue for issue in issues}
     refs = get_refs(db, ctx.organisation_id)
     imported = updated = failed = 0
+    pending_new = 0  # unflushed new points (autoflush is off)
     errors: list[dict] = []
     for idx, row in enumerate(rows):
         file_row = idx + 2  # header is row 1
@@ -350,6 +354,11 @@ async def import_io_points(
                 existing.unit = resolved["engineering_unit"]
             updated += 1
         else:
+            # Phase 6: plan IO-point limit applies to imports too; the
+            # whole import is rejected (403, nothing committed) when the
+            # new rows would exceed the plan limit.
+            check_io_point_limit(db, ctx.organisation_id, additional=pending_new + 1)
+            pending_new += 1
             point = IoPoint(
                 organisation_id=ctx.organisation_id,
                 project_id=project.id,

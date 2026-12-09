@@ -15,7 +15,32 @@ import httpx
 from app.ai.base import AiResponse
 from app.ai.errors import AiProviderError, NotConfiguredError
 
+from app.core.config import get_settings
+
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+
+
+def client_kwargs(timeout: float) -> dict[str, Any]:
+    """httpx client kwargs shared by every AI provider adapter.
+
+    trust_env=False always: provider calls must not depend on ambient
+    proxy env vars (httpx fails to construct a client when NO_PROXY
+    contains bracketed IPv6 entries such as "[::1]").
+
+    Phase 6: an explicitly configured egress proxy is honoured —
+    AI_HTTPS_PROXY wins when both are set (all provider APIs are
+    HTTPS), else AI_HTTP_PROXY. When neither is set the client is
+    built exactly as before (no `proxy` kwarg), preserving the
+    direct behaviour. The proxy value comes from Settings only; the
+    VM's runtime egress-proxy credentials are never read or copied
+    here.
+    """
+    kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": False}
+    settings = get_settings()
+    proxy = (settings.ai_https_proxy or "").strip() or (settings.ai_http_proxy or "").strip()
+    if proxy:
+        kwargs["proxy"] = proxy
+    return kwargs
 
 
 def parse_json_text(text: str) -> dict[str, Any] | None:
@@ -71,9 +96,9 @@ async def post_json(url: str, payload: dict[str, Any], headers: dict[str, str] |
         # contains bracketed IPv6 entries (e.g. "[::1]" — present in this
         # VM's egress-proxy env), which would break every adapter call
         # with a confusing generic error. A deployment that needs an
-        # egress proxy must configure it explicitly (Phase 6), not via
-        # ambient env.
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        # egress proxy must configure it explicitly (Phase 6:
+        # AI_HTTP_PROXY / AI_HTTPS_PROXY, honoured via client_kwargs()).
+        async with httpx.AsyncClient(**client_kwargs(timeout)) as client:
             resp = await client.post(url, headers=headers or {}, params=params or {}, json=payload)
             resp.raise_for_status()
             body = resp.json()
@@ -90,7 +115,7 @@ async def get_json(url: str, headers: dict[str, str] | None, params: dict[str, s
     started = time.monotonic()
     try:
         # trust_env=False — see post_json above.
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        async with httpx.AsyncClient(**client_kwargs(timeout)) as client:
             resp = await client.get(url, headers=headers or {}, params=params or {})
             resp.raise_for_status()
             body = resp.json()

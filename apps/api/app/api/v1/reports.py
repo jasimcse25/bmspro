@@ -3,13 +3,16 @@
 Report types: `project_summary`, `io_list`, `test_summary`.
 Status lifecycle: pending → processing → completed/failed.
 
-**Phase 4 deviation from §30 (recorded in the API doc and in
-IMPLEMENTATION_STATUS.md):** §30 says generation runs in Celery, but
-no Celery worker runs in this VM, so reports are generated IN-PROCESS
-in the POST request (the status still moves pending → processing →
-completed/failed inside the request and the client polls `GET /{id}`;
-the 202 response contract is unchanged). Celery is a pinned
-dependency but no worker is started or claimed here.
+**Phase 6:** generation runs as a Celery task
+(`app/workers/tasks.py::generate_report_task`, `reports` queue) with
+tenant context in the payload. When `CELERY_TASK_ALWAYS_EAGER=true`
+the task runs synchronously and the 202 response already carries the
+completed report; with a live broker it is dispatched and awaited
+briefly; when no broker is reachable the endpoint falls back to the
+same generators in-process so the request still succeeds. The client
+still polls `GET /{id}`. A live worker run is verified only where
+Redis is actually installed (see IMPLEMENTATION_STATUS.md) — no live
+worker is claimed on a host without one.
 
 Download returns a generated CSV file for all three types (CSV for
 `io_list`/`test_summary`; CSV for `project_summary` too — one format,
@@ -193,21 +196,16 @@ def create_report(
     )
     db.add(report)
     db.flush()
-    # In-process generation (no Celery worker in this VM — see module
-    # docstring). Status moves pending → processing → completed/failed
-    # inside this request; the client still polls GET /{id}.
-    report.status = "processing"
-    db.flush()
-    try:
-        content = _GENERATORS[payload.report_type](db, project)
-        storage_key = f"org/{ctx.organisation_id}/reports/{report.id}.csv"
-        get_storage().save(storage_key, content)
-        report.storage_key = storage_key
-        report.status = "completed"
-        report.generated_at = utcnow()
-    except Exception:
-        report.status = "failed"
-        report.storage_key = None
+    db.commit()
+    db.refresh(report)
+    # Phase 6: generation runs as a Celery task (reports queue). In
+    # eager mode the task runs synchronously and the 202 response
+    # already carries the completed report (as before); with a live
+    # broker the task is dispatched and awaited briefly; if no broker
+    # is reachable the endpoint falls back to in-process generation
+    # with the same shared generators, so the request still succeeds.
+    # The client still polls GET /{id} in the async case.
+    _run_report_generation(db, report, project, ctx)
     write_audit(db, action="create", resource_type="report",
                 organisation_id=ctx.organisation_id, user_id=ctx.user.id,
                 resource_id=report.id,
@@ -216,6 +214,37 @@ def create_report(
     db.commit()
     db.refresh(report)
     return report
+
+
+def _generate_in_process(db: Session, report: Report, project: Project) -> None:
+    """Shared in-process generation (fallback + pre-Phase-6 behaviour)."""
+    report.status = "processing"
+    db.flush()
+    try:
+        content = _GENERATORS[report.report_type](db, project)
+        storage_key = f"org/{report.organisation_id}/reports/{report.id}.csv"
+        get_storage().save(storage_key, content)
+        report.storage_key = storage_key
+        report.status = "completed"
+        report.generated_at = utcnow()
+    except Exception:
+        report.status = "failed"
+        report.storage_key = None
+    db.commit()
+
+
+def _run_report_generation(db: Session, report: Report, project: Project,
+                           ctx: TenantContext) -> None:
+    from app.workers.dispatch import run_task_or_none
+    from app.workers.tasks import generate_report_task
+
+    result = run_task_or_none(
+        generate_report_task, [report.id, ctx.organisation_id, ctx.user.id], timeout=60)
+    if result is not None and result.get("status") in ("completed", "failed"):
+        db.expire(report)
+        db.refresh(report)
+        return
+    _generate_in_process(db, report, project)
 
 
 @router.get("/projects/{project_id}/reports", response_model=Page[ReportRead])

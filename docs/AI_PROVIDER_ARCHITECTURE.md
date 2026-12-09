@@ -288,6 +288,30 @@ Routing is **task-based** and **config-driven**. The rules below are the Phase 0
 - **Rotation:** Credentials are rotatable without a code deploy (restart / reload of config). Rotation is an operational task (see `DEPLOYMENT_ARCHITECTURE.md`).
 - **Local adapter:** its base URL and optional key come from deployment config (`AI_LOCAL_BASE_URL`, `AI_LOCAL_API_KEY`). The base URL must be an explicit allowlisted value, not a client-supplied URL.
 
+### 6.1 Explicit proxy config (Phase 6, 2026-12-09)
+
+Provider HTTP clients are built with `trust_env=False` (see
+`app/ai/providers/_http.py`): ambient proxy environment variables
+are never read, because the dev VM's egress-proxy env contains a
+`NO_PROXY` value with bracketed IPv6 entries (`[::1]`) that httpx
+cannot parse, which broke every adapter call at client construction.
+A deployment that needs an egress proxy configures it **explicitly**
+with `AI_HTTP_PROXY` / `AI_HTTPS_PROXY` (settings in
+`app/core/config.py`, empty by default, documented in
+`.env.example`): when `AI_HTTPS_PROXY` is set it wins, else
+`AI_HTTP_PROXY`, passed as httpx `proxy=`; when neither is set the
+client is built exactly as before (no `proxy` kwarg). The proxy
+value is deployment config, never a credential — the VM's runtime
+egress-proxy credentials are never written to any file or test.
+Unit test: `tests/test_phase6.py` asserts the proxy is honoured in
+client construction (present when set, absent when unset) via a
+fake httpx client — **no live proxied provider call was made**.
+- **Quota per plan (Phase 6):** the gateway monthly quota is the
+  live subscription's plan `ai_calls_per_month` when a live
+  subscription exists, else the global default 1000
+  (`AI_MONTHLY_CALL_QUOTA_PER_ORG`). See `API_SPECIFICATION.md` §33
+  and `DATABASE_SCHEMA.md` §13.2.
+
 ---
 
 ## 7. Privacy and Authorisation Gate
@@ -451,8 +475,8 @@ Implemented 2026-12-09 (backend only; see `IMPLEMENTATION_STATUS.md` "Phase 3 �
 - Local extraction: with no provider configured, `analyse_document` uses deterministic local text parsing, labelled "local extraction, no AI provider" (`ai_generated: false`, no disclaimer) — never presented as AI output. SDS/SOO drafting has NO local fallback and refuses honestly (422 `provider_not_configured`) without a provider.
 - Anthropic health check is a minimal 1-token `messages` call (Anthropic has no list-models endpoint); OpenAI health is `GET /v1/models`, Gemini health is `GET /v1beta/models`.
 - Structured-output validation is Pydantic-based for the task flows (extraction/review); the generic `generate_structured_output` path validates against the caller-supplied JSON schema in the adapter but has no task Pydantic model — its result is returned as-is and labelled.
-- Provider HTTP clients are built with `trust_env=False` (see `app/ai/providers/_http.py`): the VM's egress-proxy env contains a `NO_PROXY` value with bracketed IPv6 entries (`[::1]`) that httpx cannot parse, which broke every adapter call at client construction. Provider calls must not depend on ambient proxy env; a deployment that needs an egress proxy must configure it explicitly (Phase 6).
-- Quota: 1000 AI calls/month/org by default (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), 403 `entitlement_required` when exceeded.
+- Provider HTTP clients are built with `trust_env=False` (see `app/ai/providers/_http.py`): the VM's egress-proxy env contains a `NO_PROXY` value with bracketed IPv6 entries (`[::1]`) that httpx cannot parse, which broke every adapter call at client construction. Provider calls must not depend on ambient proxy env; a deployment that needs an egress proxy must configure it explicitly (Phase 6 — implemented: `AI_HTTP_PROXY` / `AI_HTTPS_PROXY`, §6.1).
+- Quota: 1000 AI calls/month/org by default (`AI_MONTHLY_CALL_QUOTA_PER_ORG`), 403 `entitlement_required` when exceeded. **Phase 6:** the quota is the live subscription's plan limit when a live subscription exists (trial 100 / starter 500 / professional 5,000 / enterprise 50,000).
 - Session record additions vs `DATABASE_SCHEMA.md` §12.1: `result_json`, `fallback_used`, `prompt_template_version` (see that section's Phase 3 note).
 
 ### 17.1 Phase 4 update (2026-12-09)

@@ -33,7 +33,24 @@ no live Gemini provider call has been verified — see
 is done too (Siemens/Desigo offline workspaces, graphics, alarms,
 trends, QA/QC, handover — 7 new project pages, Vitest 102/102, live
 Playwright phase5 flow green against the same SQLite backend) and Phase 5
-as a whole is NOT marked complete — the coordinator finishes it).**
+as a whole is NOT marked complete — the coordinator finishes it). **Phase 6
+backend is done** (subscriptions with lazy 14-day trial, plans catalogue,
+usage vs quota, Edge Connector registration + health, deployment configs,
+audit log, migration 0008 — 182 backend tests green, verified live against
+the same SQLite backend and on real PostgreSQL 16.16; RLS enforcement
+(T-11/T-12) verified on real Postgres as a non-owner role; report
+generation + trend analysis verified through a real Celery worker with
+Redis 7; backup/restore scripts verified end-to-end on a scratch DB;
+no billing provider is connected — the only provider is a labelled
+stub, no payment is taken; the Edge Connector is foundations only —
+no live device connection exists; `pip-audit` found 52 known
+vulnerabilities in 5 pinned packages — recorded, not fixed in this
+phase; see [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)). **Phase 6 frontend is
+done too** (billing with usage vs quota + change-plan/cancel, read-only
+deployment config view, Edge Connector registration + health, admin
+security overview with audit log — Vitest 119/119, live Playwright
+phase6 flow green against the same SQLite backend, full live suite 6/6) and
+Phase 6 as a whole is NOT marked complete — the coordinator finishes it).**
 
 ## What it is
 
@@ -41,7 +58,9 @@ BMS Engineering Pro AI supports professional BMS engineering workflows:
 project and document management, IO engineering, requirements, SDS/SOO, HLC,
 FAT/SFAT, SAT, HVAC templates, BACnet and Modbus offline tools, Siemens and
 Desigo workspaces, graphics mapping, alarms, trend analysis, QA/QC and
-handover — with a multi-provider AI gateway (OpenAI, Anthropic, Google Gemini,
+handover, subscriptions with usage quotas, deployment configuration,
+Edge Connector foundations (no live device connection) and the audit log
+— with a multi-provider AI gateway (OpenAI, Anthropic, Google Gemini,
 optional local OpenAI-compatible model) as engineering assistance.
 
 AI output is **unverified engineering assistance until reviewed by a qualified
@@ -143,9 +162,17 @@ npm run dev                   # http://localhost:3000
   set) that create a starter system/equipment/IO/profiles/SDS draft in one
   transaction, BACnet/Modbus offline mapping CRUD + CSV import/export +
   validation (no live network code), reports (project_summary, io_list,
-  test_summary) generated in-process with CSV download**, Alembic migrations 0001
+  test_summary) generated in-process with CSV download**, **subscriptions
+  with lazy 14-day trial + plan catalogue (trial/starter/professional/
+  enterprise) + usage vs quota + change-plan/cancel (billing provider is
+  a labelled stub — test mode only, no payment is taken), deployment
+  configs (read-only view, references by name only, secrets never
+  displayed), Edge Connector registration + health reporting (foundations
+  only — no live device connection), audit log (owner/admin, paginated,
+  filterable)**, Alembic migrations 0001
   + 0002 + 0003 + 0004 + 0005 (HLC Hot Loop Check revision) + 0006 (Phase 4
-  entities, RLS policies), Next.js pages with real login, auth context,
+  entities, RLS policies) + 0007 (Phase 5 entities, RLS policies) + 0008
+  (Phase 6 subscriptions/deployment/edge, RLS policies), Next.js pages with real login, auth context,
   protected routes, organisation switcher and live dashboard/project/
   document/IO/settings data, typed Zod API client with the pagination
   envelope, Vitest + Playwright smoke + live tests, CI workflow (incl. a

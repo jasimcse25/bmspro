@@ -100,6 +100,28 @@ class Settings(BaseSettings):
     # (app/ai/pricing.py); estimates only, never invoices.
     ai_price_table_json: str = ""
 
+    ai_http_proxy: str = ""
+    ai_https_proxy: str = ""
+    # Phase 6 (2026-12-09): explicit egress-proxy config for the AI
+    # gateway (AI_PROVIDER_ARCHITECTURE §6.1). Empty (default) preserves
+    # the trust_env=False direct behaviour exactly: no ambient proxy env
+    # is read. When set, the value is passed as httpx `proxy=` when the
+    # provider clients are built (app/ai/providers/_http.py). Only one
+    # value is used per client: AI_HTTPS_PROXY wins when both are set
+    # (all provider APIs are HTTPS), else AI_HTTP_PROXY. Never put
+    # credentials in these values in a committed file; they are env-only.
+
+    # --- Billing (Phase 6) ---
+    # Pluggable billing provider; "stub" is the only implementation
+    # (test-mode/sandbox semantics, no live provider, no card data).
+    # Md has not chosen a live billing provider.
+    billing_provider: str = "stub"
+    # Celery eager mode: when True, tasks run synchronously in-process
+    # (tests / single-process dev). Default False: tasks are dispatched
+    # to Redis and run on a worker; if the broker is unreachable the
+    # report/trend endpoints fall back to in-process generation.
+    celery_task_always_eager: bool = False
+
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
 
 

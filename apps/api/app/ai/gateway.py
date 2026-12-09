@@ -226,8 +226,23 @@ class AiOrchestrationService:
         return rows
 
     # --------------------------------------------------------------- quota
+    def _plan_ai_quota(self, db: Session, organisation_id: str) -> int:
+        """Phase 6: the AI monthly quota is the live plan's limit when
+        the organisation has a live subscription, else the global
+        default (AI_MONTHLY_CALL_QUOTA_PER_ORG). The plan limit is the
+        entitlement; the global setting is the fallback for
+        organisations without a subscription."""
+        try:
+            from app.core.entitlements import get_active_subscription, get_plan_limits
+
+            if get_active_subscription(db, organisation_id) is None:
+                return self.settings.ai_monthly_call_quota_per_org
+            return get_plan_limits(db, organisation_id)["ai_calls_per_month"]
+        except Exception:
+            return self.settings.ai_monthly_call_quota_per_org
+
     def _check_quota(self, db: Session, organisation_id: str) -> None:
-        quota = self.settings.ai_monthly_call_quota_per_org
+        quota = self._plan_ai_quota(db, organisation_id)
         used = (
             db.query(AiUsageRecord)
             .filter(AiUsageRecord.organisation_id == organisation_id,
@@ -239,14 +254,15 @@ class AiOrchestrationService:
                 f"Monthly AI call quota exceeded ({used}/{quota} calls used)")
 
     def quota_usage(self, db: Session, organisation_id: str) -> dict:
+        quota = self._plan_ai_quota(db, organisation_id)
         used = (
             db.query(AiUsageRecord)
             .filter(AiUsageRecord.organisation_id == organisation_id,
                     AiUsageRecord.created_at >= _month_start(_utcnow()))
             .count()
         )
-        return {"quota": self.settings.ai_monthly_call_quota_per_org, "used": used,
-                "remaining": max(0, self.settings.ai_monthly_call_quota_per_org - used)}
+        return {"quota": quota, "used": used,
+                "remaining": max(0, quota - used)}
 
     # --------------------------------------------------------- privacy gate
     def _privacy_gate(self, provider_name: str, authorised: bool, org_consent: bool) -> None:

@@ -45,6 +45,29 @@ with Zod 3.
 > section). No page renders demo data: when the API cannot be reached,
 > pages show an honest error instead.
 >
+> **Phase 6 — subscriptions, deployment config, Edge Connector
+> foundations and security overview are live.** `/billing` shows the
+> current subscription (a 14-day trial is created lazily by the backend
+> for organisations without one), usage vs quota (projects, IO points,
+> AI calls, seats — quotas come from the usage response), and the plan
+> catalogue (trial/starter/professional/enterprise, seeded limits) with
+> change-plan and cancel flows. **No billing provider is connected**:
+> the only provider is the labelled stub test-mode provider — no payment
+> is taken and no card details are collected anywhere. `/deployment` is
+> a read-only deployment-config view (GET /deployment-configs/current;
+> 404 = no config recorded yet) showing references by name only, plus
+> live edition/retention/API/AI health — secrets are never displayed.
+> `/edge-connectors` registers connector identities (outbound-only,
+> read-only by default, allowlist of `domain:action` tokens) and
+> `/edge-connectors/[id]` shows last-seen/last-health, a manual health
+> report action, health history from the audit log, and queued commands
+> (stored as pending, never executed). **Foundations only — no live
+> device connection exists.** `/admin/security` shows the documented
+> RLS/isolation state (no security-status endpoint exists in the
+> backend), the documented auth-hardening configuration, and the real
+> append-only audit log (owner/admin only, paginated, filterable by
+> action/resource type/user). No page renders demo data as real.
+>
 > **Token storage:** access + refresh tokens live in httpOnly cookies
 > (`bmspro_access` / `bmspro_refresh`) set by the Next.js API proxy
 > (`app/api/proxy/[...path]/route.ts`), which forwards them to FastAPI as
@@ -83,7 +106,7 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | Vitest (unit tests in `lib/__tests__/`) |
 | `npm run test:e2e` | Playwright smoke tests (`e2e/smoke.spec.ts`, no backend needed) |
-| `npm run test:e2e:live` | Playwright live flows (`E2E_LIVE_API=1`, needs a running backend with a fresh DB — `e2e/auth.spec.ts` register → dashboard, `e2e/phase2.spec.ts` project + entities + document + IO import → dashboard counts, `e2e/phase3.spec.ts` AI gateway + requirements + SDS/SOO + HLC, `e2e/phase4.spec.ts` HVAC template + FAT test + execution + sign-off + BACnet import + HLC + report, `e2e/phase5.spec.ts` Siemens import + graphic + alarm + trend + QA/QC + handover sign-off). Note: the register rate limit is 10/hour/IP per API process — restart the API before a full live run if many registrations already happened within the hour, or registration 429s will fail the specs. Also start the API with `GOOGLE_API_KEY=` (empty): the phase3/phase4 specs assert the no-provider-configured state, and a real key in `apps/api/.env` makes the /ai page honestly show Gemini configured instead. |
+| `npm run test:e2e:live` | Playwright live flows (`E2E_LIVE_API=1`, needs a running backend with a fresh DB — `e2e/auth.spec.ts` register → dashboard, `e2e/phase2.spec.ts` project + entities + document + IO import → dashboard counts, `e2e/phase3.spec.ts` AI gateway + requirements + SDS/SOO + HLC, `e2e/phase4.spec.ts` HVAC template + FAT test + execution + sign-off + BACnet import + HLC + report, `e2e/phase5.spec.ts` Siemens import + graphic + alarm + trend + QA/QC + handover sign-off, `e2e/phase6.spec.ts` billing trial → change plan → cancel + deployment view + Edge Connector register/health + security audit). Note: the register rate limit is 10/hour/IP per API process — restart the API before a full live run if many registrations already happened within the hour, or registration 429s will fail the specs. Also start the API with `GOOGLE_API_KEY=` (empty): the phase3/phase4 specs assert the no-provider-configured state, and a real key in `apps/api/.env` makes the /ai page honestly show Gemini configured instead. |
 
 ## Pages
 
@@ -108,6 +131,10 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 - `/projects/[id]/trends` — trend definitions + series table (cursor pagination, "Load more"), JSON/CSV ingest, Run analysis (min/max/mean/stddev, gaps, anomalies), plain-SVG chart
 - `/projects/[id]/qa-qc` — issues with status lifecycle (incl. reopen moves), comments, "Explain with AI" (labelled AI-generated, unverified — advisory only; 422s surfaced honestly)
 - `/projects/[id]/handover` — packages with checklist editor + linked documents, backend-computed readiness, Mark ready, owner/admin sign-off, manifest JSON/CSV downloads from the backend
+- `/billing` — current subscription (lazy 14-day trial), usage vs quota (projects / IO points / AI calls / seats, quotas from the usage response), plan catalogue (trial/starter/professional/enterprise with seeded limits), change-plan + cancel flows (owner/billing_admin); test-mode banner — no billing provider is connected, no payment is taken, no card form exists
+- `/deployment` — read-only deployment config (GET /deployment-configs/current; 404 = none recorded yet): edition, refs by name only, backup schedule/retention, plus live API/AI health and organisation edition/retention; secrets are never displayed
+- `/edge-connectors` — Edge Connector foundations only: register a connector (name, allowlist of `domain:action` tokens, outbound-only, read-only by default) + list with last-seen/health; `/edge-connectors/[id]` — latest health, manual health-report action, health history from the audit log, queued commands (pending, never executed). No live device connection exists.
+- `/admin/security` — RLS/isolation state (documented verification — no security-status endpoint exists), auth-hardening configuration (documented), and the real append-only audit log (owner/admin only, paginated, filterable by action/resource type/user id)
 - `/settings` — live organisation settings + member list, invites and role changes from the API (owner/admin manage members; invites are recorded only — no email is sent)
 
 ## API client
@@ -147,6 +174,12 @@ fallback data). All lists return the pagination envelope
 - `listTrends()` / `createTrend()` / `getTrend()` / `updateTrend()` / `deleteTrend()` / `listTrendSeries()` / `ingestTrendSeries()` / `analyseTrend()` — trends (series are cursor-paginated `{items, next_cursor}`; analyse returns the analysis directly, incl. `stddev`, `bad_quality_count`, `gaps`, `anomalies` with `reason`)
 - `listQaIssues()` / `createQaIssue()` / `getQaIssue()` / `updateQaIssue()` / `deleteQaIssue()` / `listQaComments()` / `createQaComment()` — QA/QC issues + comments (comments use `text`; PATCH takes no `reference`)
 - `listHandoverPackages()` / `createHandoverPackage()` / `getHandoverPackage()` / `updateHandoverPackage()` / `deleteHandoverPackage()` / `signOffHandoverPackage()` / `getHandoverManifestUrl()` / `getHandoverManifestCsvUrl()` — handover (readiness is inline on the package GET as `readiness: {ready, missing}`; sign-off needs status `ready`)
+- `listPlans()` / `getSubscription()` / `createSubscription()` / `changePlanSubscription()` / `cancelSubscription()` / `getBillingUsage()` — billing (`/api/v1/billing`; plans are a bare array of flat rows `{id, key, name, description, seats, max_projects, max_io_points, ai_calls_per_month}`; subscriptions carry `plan_key` and `billing_provider: "stub"`; create/change-plan bodies carry `plan_key`; GET /subscriptions lazily creates a 14-day trial; usage returns quotas directly)
+- `getDeploymentConfig()` — deployment config (`GET /api/v1/deployment-configs/current`; 404 = none recorded yet; values are references by name only)
+- `listEdgeConnectors()` / `registerEdgeConnector()` / `getEdgeConnector()` / `reportEdgeConnectorHealth()` / `listEdgeConnectorCommands()` — Edge Connectors (`/api/v1/edge-connectors`; page envelope for lists; create body `{name, outbound_only, read_only, allowlist}`; health is a POST that records `last_seen_at` + `last_health`; commands are stored as `pending`, never executed)
+- `listAudit()` / `getAudit()` — audit log (`GET /api/v1/audit`, owner/admin only, page envelope, filters `action` / `resource_type` / `resource_id` / `user_id`). There is no `/api/v1/security/status` endpoint in the backend — the security page shows the documented RLS statement instead (see `lib/phase6.ts`).
+
+`lib/phase6.ts` — pure helpers with Vitest coverage: plan key/name/limit resolution (flat plan fields), usage percent/state/quota labels, `isNotFoundError` / `isForbiddenError`, deployment-config display values (secret-like keys masked, `*_ref` names shown), connector health labels, audit filter query builder, `isHealthReportAudit`, and the documented auth-hardening + RLS statements (`AUTH_HARDENING_ITEMS`, `RLS_DOCUMENTED_STATEMENT`).
 
 `lib/phase5.ts` — pure helpers with Vitest coverage: workspace CSV templates + row parsing, graphic definition parsing, alarm state rules + severity rank, trend series CSV/JSON parsing + anomaly/gap formatters, QA/QC transition map, handover checklist parse/render + missing-item formatter.
 

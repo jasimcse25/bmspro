@@ -79,6 +79,19 @@ test("unauthenticated Phase 5 project pages redirect to /login", async ({ page }
   await expect(page).toHaveURL(/\/login$/);
 });
 
+test("unauthenticated Phase 6 pages redirect to /login", async ({ page }) => {
+  await page.goto("/billing");
+  await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/deployment");
+  await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/edge-connectors");
+  await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/edge-connectors/some-connector-id");
+  await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/admin/security");
+  await expect(page).toHaveURL(/\/login$/);
+});
+
 test("login with the API down shows an honest error, not a fake success", async ({ page }) => {
   await page.goto("/login");
   await page.getByLabel("Work email").fill("nobody@example.com");

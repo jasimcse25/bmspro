@@ -231,7 +231,7 @@ Validation errors return `400` in this API (not `422`); FastAPI's default `422` 
 | Endpoint | Method | Auth | Description |
 |---|---|---|---|
 | `/health` | GET | None | Liveness. Returns `200 {"status":"ok"}`. Unversioned. |
-| `/api/v1/health` | GET | None | Readiness: `200 {"status":"ok","database":"ok","redis":"ok","version":"0.1.0"}` (or `503` with per-dependency status when a dependency is down). |
+| `/api/v1/health` | GET | None | Readiness: `200 {"status":"ok","database":"ok","storage":"ok",...}` (or `503` with per-dependency status when a dependency is down). **Phase 6 (2026-12-09):** readiness now does real checks — DB `SELECT 1` and storage path exists/writable. (The Phase 0 row also listed `redis`; the implemented response reports `database` + `storage` only.) |
 | `/api/v1/openapi.json` | GET | None (dev) / per deployment | Generated OpenAPI schema. |
 | `/api/v1/version` | GET | None | `{"api_version":"v1","app_version":"0.1.0","schema_version":"<alembic head>"}`. |
 
@@ -739,7 +739,16 @@ Base: `/api/v1/projects/{project_id}/trends`.
 
 **Trend schema:** `{id, organisation_id, project_id, io_point_id, name, interval_seconds, unit, analysis_result, created_at, updated_at, created_by}`.
 
-**Phase 5 implementation (2026-12-09):** definitions CRUD + series + analysis are implemented. Ingest (`POST .../series`) accepts bulk JSON `{samples: [{sampled_at, value, quality?}]}` (default) OR a multipart CSV upload (columns `sampled_at,value,quality`); per-row errors are reported without failing the file, and the response is `{created, updated, skipped, errors[]}`. **Duplicate `(trend_id, sampled_at)` is an UPSERT**: the later sample updates the stored `value`/`quality` (enforced by the unique index in migration 0007). Series listing is cursor pagination as §3 states (`cursor` is an opaque encoding of the last returned `sampled_at`; rows oldest first; `from`/`to` ISO 8601 filters; `limit` 1–100, default 50). `POST .../analyse` runs in-process (not async — the `202 if async` in the Phase 0 row is superseded) and returns the analysis, storing it in `trends.analysis_result`: `{count, min, max, mean, stddev, bad_quality_count, gaps[], anomalies[]}`. Gap rule: an interval between consecutive samples longer than 2× `interval_seconds` (or, when no interval is configured, 2× the median observed interval), capped at the first 50 gaps (`{from, to, gap_seconds}`). Anomaly rule: a non-NULL sample whose value lies outside mean ± 3× standard deviation (`{sampled_at, value, reason}`); rows with `quality='bad'` are counted in `bad_quality_count` and are not treated as anomalies by themselves. All offline — no live polling, no polling code.
+**Phase 5 implementation (2026-12-09):** definitions CRUD + series + analysis are implemented. Ingest (`POST .../series`) accepts bulk JSON `{samples: [{sampled_at, value, quality?}]}` (default) OR a multipart CSV upload (columns `sampled_at,value,quality`); per-row errors are reported without failing the file, and the response is `{created, updated, skipped, errors[]}`. **Duplicate `(trend_id, sampled_at)` is an UPSERT**: the later sample updates the stored `value`/`quality` (enforced by the unique index in migration 0007). Series listing is cursor pagination as §3 states (`cursor` is an opaque encoding of the last returned `sampled_at`; rows oldest first; `from`/`to` ISO 8601 filters; `limit` 1–100, default 50). `POST .../analyse` returns the analysis, storing it in `trends.analysis_result`: `{count, min, max, mean, stddev, bad_quality_count, gaps[], anomalies[]}`. Gap rule: an interval between consecutive samples longer than 2× `interval_seconds` (or, when no interval is configured, 2× the median observed interval), capped at the first 50 gaps (`{from, to, gap_seconds}`). Anomaly rule: a non-NULL sample whose value lies outside mean ± 3× standard deviation (`{sampled_at, value, reason}`); rows with `quality='bad'` are counted in `bad_quality_count` and are not treated as anomalies by themselves. All offline — no live polling, no polling code.
+
+**Phase 6 implementation (2026-12-09):** `POST .../analyse` is now
+wired into Celery (`analyse_trend_task`, `trends` queue): with a
+reachable Redis broker the task runs in a worker and the endpoint
+awaits the result (up to 30 s); if the broker is unreachable the
+endpoint falls back to the same shared computation in-process
+(`app/core/trend_analysis.py`), so the response contract is
+unchanged. A real worker run was verified live in Phase 6 (see
+`IMPLEMENTATION_STATUS.md`).
 
 ---
 
@@ -839,17 +848,30 @@ The exact disclaimer wording is fixed in Phase 3; the fields above are the contr
 
 ## 29. Billing and Subscriptions
 
-Base: `/api/v1/billing`. Payment processing is a Phase 6 concern; these endpoints model subscription records and entitlements. **No endpoint in this section accepts or returns card data or payment tokens.**
+Base: `/api/v1/billing`. Payment processing is a Phase 6 concern; these endpoints model subscription records and entitlements. **No endpoint in this section accepts or returns card data or payment tokens.** No live billing provider exists — `BILLING_PROVIDER=stub` only (`IBillingProvider` + `StubBillingProvider`, `app/billing/__init__.py`); the stub is in-memory, test-mode only, no network, no card data.
 
 | Endpoint | Method | Auth / Roles | Description |
 |---|---|---|---|
-| `/api/v1/billing/subscriptions` | GET | JWT; `owner`, `billing_admin`, `admin` | Get the active subscription for the active organisation (single object, not a list). |
-| `/api/v1/billing/subscriptions` | POST | JWT; `owner`, `billing_admin` | Create / start a subscription (trial or plan selection). Body: `{plan}`. `201`. (Phase 6; reserved.) |
-| `/api/v1/billing/subscriptions/{subscription_id}` | PATCH | JWT; `owner`, `billing_admin` | Change plan / cancel. Body: `{plan? \| status:"cancelled"?}`. (Phase 6; reserved.) |
-| `/api/v1/billing/usage` | GET | JWT; `owner`, `billing_admin`, `admin` | Usage summary for the current period: `{ai_calls, ai_tokens, cost_estimate, currency, projects_used, seats_used}`. (Phase 6; AI usage is available earlier via §28.) |
-| `/api/v1/billing/plans` | GET | JWT; any member | List available plans (public catalogue for the edition). (Phase 6; reserved.) |
+| `/api/v1/billing/plans` | GET | JWT; any member | List the plan catalogue (`subscription_plans`): `{id, key, name, seats, max_projects, max_io_points, ai_calls_per_month, is_active}`. Seeded plans: trial / starter / professional / enterprise (limits in `DATABASE_SCHEMA.md` §13.2). |
+| `/api/v1/billing/subscriptions` | GET | JWT; `owner`, `billing_admin`, `admin` | Get the active subscription for the active organisation (single object, not a list). **Lazily creates a 14-day trial** when the org has no live subscription. |
+| `/api/v1/billing/subscriptions` | POST | JWT; `owner`, `billing_admin` | Create / start a subscription. Body: `{plan_key}`. `201`. If a live subscription already exists on a different plan it changes plan; same plan → `409`. Unknown plan → `400`. |
+| `/api/v1/billing/subscriptions/{subscription_id}` | PATCH | JWT; `owner`, `billing_admin` | Change plan / cancel (API §29 compat). Body: `{plan_key? \| status:"cancelled"?}`. |
+| `/api/v1/billing/subscriptions/{subscription_id}/change-plan` | POST | JWT; `owner`, `billing_admin` | Change plan. Body: `{plan_key}`. |
+| `/api/v1/billing/subscriptions/{subscription_id}/cancel` | POST | JWT; `owner`, `billing_admin` | Cancel (sets `status=cancelled`, `cancelled_at`). Re-cancel → `409`. |
+| `/api/v1/billing/usage` | GET | JWT; `owner`, `billing_admin`, `admin` | Usage summary for the current month: `{plan_key, status, ai_calls, ai_calls_quota, ai_calls_remaining, ai_tokens, cost_estimate, currency, projects_used, projects_limit, seats_used, seats_limit, io_points_used, io_points_limit}`. |
 
-**Subscription schema:** `{id, organisation_id, plan, status, seats, current_period_start, current_period_end, trial_ends_at, cancelled_at, external_subscription_id, external_customer_id, metadata, created_at, updated_at, created_by}`.
+**Subscription schema:** `{id, organisation_id, plan_key, status, seats, current_period_start, current_period_end, trial_ends_at, cancelled_at, external_subscription_id, external_customer_id, metadata, created_at, updated_at, created_by}`.
+
+**Entitlement enforcement (Phase 6, 2026-12-09):** plan limits are
+enforced server-side (`app/core/entitlements.py`) — project creation
+(`check_project_limit`), IO point creation + CSV import
+(`check_io_point_limit`), member invitation (`check_seat_limit`),
+and the AI gateway monthly quota (the gateway uses the live
+subscription's plan `ai_calls_per_month` when a live subscription
+exists, else the global `AI_MONTHLY_CALL_QUOTA_PER_ORG` setting).
+Exceeding a limit returns `403 entitlement_required` with
+`details {limit, used, plan}`. All billing mutations are
+audit-logged (`resource_type: subscription`).
 
 ---
 
@@ -868,7 +890,17 @@ Base: `/api/v1/projects/{project_id}/reports` and `/api/v1/reports` (organisatio
 
 **Report schema:** `{id, organisation_id, project_id, name, report_type, status, storage_key, parameters, generated_by, generated_at, created_at, updated_at, created_by}`.
 
-**Phase 4 implementation (2026-12-09):** report types `project_summary`, `io_list`, `test_summary`. **Deviation from §30's "Generation runs in Celery": no Celery worker runs in this VM, so reports are generated IN-PROCESS in the POST request** (status moves pending → processing → completed/failed inside the request; the client still polls `GET /{id}` and the 202 response contract is unchanged). Celery is a pinned dependency but no worker is started or claimed here — do not claim Celery execution. **Download format: CSV for all three types** (CSV for `io_list`/`test_summary`; CSV for `project_summary` too — one format). Download is audited. Files are stored under `org/<organisation_id>/reports/<report_id>.csv` in local storage (S3 replacement is a Phase 6 item). Organisation-level reports (`project_id=null`) are listed at `GET /api/v1/reports`; flat `GET /api/v1/reports/{report_id}` and `GET /api/v1/reports/{report_id}/download` also exist (Phase 4 addition, for org-level reports). A download before `completed` returns 409.
+**Phase 6 implementation (2026-12-09):** report generation is now
+wired into Celery (`generate_report_task`, `reports` queue) with
+the same pattern as §25: with a reachable Redis broker the task
+runs in a worker (verified live — see
+`IMPLEMENTATION_STATUS.md`); if the broker is unreachable the
+endpoint falls back to the same in-process generators, so the 202
+response contract is unchanged. A real worker run was verified in
+Phase 6. Report types `project_summary`, `io_list`, `test_summary`.
+**Deviation closed:** the Phase 4 "generated in-process" note no
+longer applies when a worker is running; it remains the fallback
+when no broker is reachable. **Download format: CSV for all three types** (CSV for `io_list`/`test_summary`; CSV for `project_summary` too — one format). Download is audited. Files are stored under `org/<organisation_id>/reports/<report_id>.csv` in local storage (S3 replacement is a Phase 6 item). Organisation-level reports (`project_id=null`) are listed at `GET /api/v1/reports`; flat `GET /api/v1/reports/{report_id}` and `GET /api/v1/reports/{report_id}/download` also exist (Phase 4 addition, for org-level reports). A download before `completed` returns 409.
 
 ---
 
@@ -913,15 +945,54 @@ Audit records are **read-only** via the API. There is no POST/PATCH/DELETE for a
   two-dimensional — per-IP *and* per-account — which slowapi's single
   key function per endpoint does not express cleanly, and the in-memory
   limiter avoids a new dependency; recorded here, not silently chosen.)
-- **AI quota** (Phase 3): per-org monthly AI call quota from config,
-  default **1000 calls/month/org** (`AI_MONTHLY_CALL_QUOTA_PER_ORG`).
-  Enforced in the gateway by counting `ai_usage_records` in the current
-  UTC month; exceeded → `403 entitlement_required` with the session
-  marked `failed`, and no provider call is made. This is an entitlement
-  limit, not a rate limit — it is not a sliding window and has no
-  `Retry-After` header.
+- **AI quota** (Phase 3, updated Phase 6): per-org monthly AI call quota. **Phase 6:** the quota is the live subscription's plan `ai_calls_per_month` when a live subscription exists (trial 100, starter 500, professional 5,000, enterprise 50,000 — `DATABASE_SCHEMA.md` §13.2), else the global default **1000 calls/month/org** (`AI_MONTHLY_CALL_QUOTA_PER_ORG`). Enforced in the gateway by counting `ai_usage_records` in the current UTC month; exceeded → `403 entitlement_required` with the session marked `failed`, and no provider call is made. This is an entitlement limit, not a rate limit — it is not a sliding window and has no `Retry-After` header.
 - **Idempotency:** `POST` endpoints that create resources accept an optional `Idempotency-Key` header (Phase 1+). Replaying the same key within the retention window returns the original response instead of creating a duplicate. AI session creation and file uploads are the first endpoints where this matters; Phase 1 records which endpoints support it.
 - **Request ids:** Every response carries an `X-Request-Id` header; clients should include it in bug reports. Server logs include it on every line for that request.
+
+---
+
+## 34. Deployment Configs and Edge Connectors (Phase 6)
+
+### 34.1 Deployment configs
+
+Base: `/api/v1/deployment-configs`. One active config per
+organisation (second create → `409`). Config refs are **names
+only** — the API rejects any ref containing `://`, `=`, `sk-`,
+`ghp_`, `AKIA`, `password`/`secret`/`token`/`bearer` or spaces
+(`400`). `backup_schedule_cron` must be a 5-field cron (`400`
+otherwise). Writes are `owner`/`admin` only; all mutations are
+audit-logged (`resource_type: deployment_config`).
+
+| Endpoint | Method | Auth / Roles | Description |
+|---|---|---|---|
+| `/api/v1/deployment-configs` | POST | JWT; `owner`, `admin` | Create. Body: `{edition, database_ref?, storage_bucket_ref?, redis_ref?, ai_credentials_ref?, backup_schedule_cron?, backup_retention_days?, notes?}`. `201`. |
+| `/api/v1/deployment-configs/current` | GET | JWT; any member | Get the active config for the active organisation. |
+| `/api/v1/deployment-configs/{id}` | GET | JWT; any member | Get one config. |
+| `/api/v1/deployment-configs/{id}` | PATCH | JWT; `owner`, `admin` | Update (same validation as create). |
+| `/api/v1/deployment-configs/{id}` | DELETE | JWT; `owner`, `admin` | Soft-delete. |
+
+**Schema:** `{id, organisation_id, edition, database_ref, storage_bucket_ref, redis_ref, ai_credentials_ref, backup_schedule_cron, backup_retention_days, notes, created_at, updated_at, created_by}`.
+
+### 34.2 Edge Connectors (registration + health only)
+
+Base: `/api/v1/edge-connectors`. **Scaffolding only — no live
+network code, no device path.** Connectors are outbound-only and
+read-only by default. Audit `actor_type='edge_connector'` is
+reserved in the schema but **never emitted** (no connector exists
+yet; asserted by `tests/test_phase6.py`).
+
+| Endpoint | Method | Auth / Roles | Description |
+|---|---|---|---|
+| `/api/v1/edge-connectors` | POST | JWT; `owner`, `admin` | Register. Body: `{name, allowlist?}` — allowlist entries must be `domain:action` (`400` otherwise). `201`. Defaults: `status=registered`, `outbound_only=true`, `read_only=true`. |
+| `/api/v1/edge-connectors` | GET | JWT; any member | List (envelope). |
+| `/api/v1/edge-connectors/{id}` | GET | JWT; any member | Get one. |
+| `/api/v1/edge-connectors/{id}` | PATCH | JWT; `owner`, `admin` | Update name/allowlist/status. |
+| `/api/v1/edge-connectors/{id}` | DELETE | JWT; `owner`, `admin` | Soft-delete (revokes). |
+| `/api/v1/edge-connectors/{id}/health` | POST | JWT; `owner`, `admin`, `engineer` | Connector reports health. Body: `{status?, details?}`. Records `last_seen_at` + `last_health`; revoked connector → `409`. |
+| `/api/v1/edge-connectors/{id}/commands` | POST | JWT; `owner`, `admin` | Store a command (`{command, payload?}`) — **stored only, never executed**. Read-only connector → `403`; command not in the allowlist → `403`. `201 {status: "pending"}`. |
+| `/api/v1/edge-connectors/{id}/commands` | GET | JWT; any member | List stored commands. |
+
+**Schema:** `{id, organisation_id, name, status, outbound_only, read_only, allowlist, last_seen_at, last_health, created_at, updated_at, created_by}`.
 
 ---
 

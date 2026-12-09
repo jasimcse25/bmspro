@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit
 from app.core.database import get_db
+from app.core.entitlements import check_project_limit
 from app.core.pagination import Page, paginate
 from app.core.security import TenantContext, require_roles, resolve_tenant
 from app.models.project import Project
@@ -46,6 +47,8 @@ def create_project(
     ctx: TenantContext = _WRITE,
     db: Session = Depends(get_db),
 ):
+    # Phase 6: plan project limit, enforced server-side (403 when exceeded).
+    check_project_limit(db, ctx.organisation_id)
     project = Project(organisation_id=ctx.organisation_id, created_by=ctx.user.id, **payload.model_dump())
     db.add(project)
     write_audit(db, action="create", resource_type="project", organisation_id=ctx.organisation_id,
